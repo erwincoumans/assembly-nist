@@ -200,13 +200,14 @@ class SdfContacts:
 
 
 # SdfDcdContacts' collider settings by family, and by task where one differs (pretrained policy, 64 to 160 episodes
-# per task): the threads are exact distance fields, whose overlaps are the sums of their depths, and a few contacts
-# hold them (more jam the nuts: N16 98% with 2, 88% with 4, 17% with 32); the connectors' grids of thin walls are not
-# distances away from their surfaces, so an overlap is twice its shallower depth, and the plugs need many contacts
-# around their shells (USB 9% with 4, 40% with 8, 71% with 32; MuJoCo Warp's contacts 82%) - but BNC's round
-# bayonet fewer (99% with 8, 92% with 32)
+# per task): the threads' contacts are sampled on the nut's flanks, crests and faces in 8 sectors around its axis
+# (thread_contacts, 32 lanes): the search's few points left most of the helix free, and nuts slid down their bolts
+# without turning (a nut dropped through its thread under its own weight, and a policy pushed every nut home);
+# the connectors' grids of thin walls are not distances away from their surfaces, so an overlap is twice its
+# shallower depth, and the plugs need many contacts around their shells (USB 9% with 4, 40% with 8, 71% with 32;
+# MuJoCo Warp's contacts 82%) - but BNC's round bayonet fewer (99% with 8, 92% with 32)
 FAMILY_SETTINGS = {
-    "nut": dict(seeds=8, contacts=2, shallow_overlap=False),
+    "nut": dict(seeds=32, thread_contacts=True),
     "connector": dict(seeds=32, contacts=32, shallow_overlap=True),
 }
 TASK_SETTINGS = {"BNC": dict(seeds=16, contacts=8)}
