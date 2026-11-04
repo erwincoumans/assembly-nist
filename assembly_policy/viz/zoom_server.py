@@ -16,7 +16,7 @@ Replies, one JSON object a line on stdout: {"status": text} while busy, {"ready"
 Shared memory (created by the window):
   ctrl   float64[16]: [view number, x, y (the view's top left, in tiles: column, row), k (tiles across), width, height,
                        speed (simulated s per s), paused, restart number]
-  frames float64[8] header [frame number, slot, width, height, t (s), succeeded, ended, -] then two slots of
+  frames float64[8] header [frame number, slot, width, height, t (s), succeeded, ended, outcomes shown] then two slots of
          max_w * max_h * 3 bytes (RGB): the window reads the slot of the newest frame.
 """
 from __future__ import annotations
@@ -75,8 +75,9 @@ class Grid:
         return dict(ready=True, side=self.side, n=self.N, succeeded=int(self.succ[:self.N].sum()), task=self.task,
                     label=self.label, tile_aspect=self.tile_aspect, seconds=self.sim_end)
 
-    def frame(self, t, x, y, k, w, h):
-        """The view at simulated time t (looped): (h, w, 3) uint8 on the GPU, succeeded and ended so far."""
+    def frame(self, t, x, y, k, w, h, known=False):
+        """The view at simulated time t (looped): (h, w, 3) uint8 on the GPU, succeeded and ended so far. known: every
+        tile framed by its outcome (after the first full pass), else only the episodes that have ended."""
         import torch
         from .zoom_grid import pick_level, view_at
         t = min(t % self.loop, self.sim_end)
@@ -88,7 +89,7 @@ class Grid:
         lvl = pick_level(self.levels, k, ky, w)
         g = lvl.g
         origin = (math.floor(y+ky/2-g/2), math.floor(x+k/2-g/2))      # (the block around the view's centre)
-        img = view_at(lvl.render(qnow, ended, self.succ, origin), lvl, x, y, k, w, h)
+        img = view_at(lvl.render(qnow, (ended | known) & self.real, self.succ, origin), lvl, x, y, k, w, h)
         return img, int((ended & self.succ).sum()), int(ended.sum()), t
 
 
@@ -169,7 +170,7 @@ def main():
                 commands.put(line)
         commands.put('{"cmd": "quit"}')
     threading.Thread(target=read, daemon=True).start()
-    grid, clock, paused_at, restart, frame_no = None, time.monotonic(), None, ctrl[8], 0
+    grid, clock, paused_at, restart, frame_no, known = None, time.monotonic(), None, ctrl[8], 0, False
     say(status="worker ready")
     while True:
         try:
@@ -186,7 +187,7 @@ def main():
                     else:
                         r = live(c)
                     grid = Grid(**r)
-                    clock, paused_at = time.monotonic(), None
+                    clock, paused_at, known = time.monotonic(), None, False
                     say(**grid.info())
                 except Exception as e:      # (one bad command does not end the worker)
                     import traceback
@@ -211,11 +212,12 @@ def main():
             time.sleep(0.02)
             continue
         t = ((paused_at or t0)-clock)*max(speed, 0.0)
-        img, succeeded, ended, t = grid.frame(t, x, y, k, w, h)
+        known = bool(known or t >= grid.loop)               # (after the first full pass: every outcome is shown)
+        img, succeeded, ended, t = grid.frame(t, x, y, k, w, h, known)
         slot = 1-int(head[1]) if frame_no else 0
         slots[slot][:w*h*3] = img.reshape(-1).cpu().numpy()
         frame_no += 1
-        head[2:7] = (w, h, t, succeeded, ended)
+        head[2:8] = (w, h, t, succeeded, ended, known)
         head[1] = slot
         head[0] = frame_no
         time.sleep(max(0.0, 1.0/FPS-(time.monotonic()-t0)))

@@ -233,7 +233,7 @@ def zoom_video(task, qpos, success, done_at, dt, out, out_w=1920, out_h=1080, fp
             k = math.exp(math.log(2.0)+z*(math.log(k_end)-math.log(2.0)))
             k_idx = torch.minimum(end, torch.tensor(step, device="cuda"))
             qnow = q_all[k_idx, torch.arange(side*side, device="cuda")]
-            ended = (end <= step) & real
+            ended = ((end <= step) | (not first)) & real            # (the loops: every outcome framed)
             w_tile = out_w/k
             cover = [L for L in levels if L.g >= min(side, math.ceil(k)+2)]      # (finest first)
             fine = [L for L in cover if L.W >= 0.8*w_tile]
