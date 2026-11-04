@@ -91,6 +91,13 @@ class Level:
         self.origin = None
         self.place(self.lo, self.lo)
 
+    def reuse(self, mocap):
+        """The same scene and grid size for other rollouts: their mocap poses (the render context stays)."""
+        import torch
+        self.mocap = None if mocap is None else torch.as_tensor(mocap, dtype=torch.float32, device="cuda")
+        self.origin = None
+        self.place(self.lo, self.lo)
+
     def place(self, r0, c0):
         """The level's worlds: the episodes of the g x g cells from (r0, c0), in mosaic order (row major)."""
         import warp as wp
@@ -173,14 +180,57 @@ def pick_level(levels, k, ky, out_w):
     return fine[-1] if fine else cover[0]
 
 
+MODEL_CACHE = None      # (the compiled models' directory: $XDG_CACHE_HOME or ~/.cache, assembly_nist_zoom)
+
+
+def model_key(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, board_fixtures=True):
+    """build_model's cache key: its arguments (the start pose only where the camera follows it) and the simulation code's
+    and this file's modification times (a change rebuilds)."""
+    import hashlib
+    import os
+    from pathlib import Path
+    here = Path(__file__).resolve()
+    code = max(f.stat().st_mtime for f in [here, *(here.parents[1]/"sim").glob("*.py")])
+    look_key = None if look is None else np.round(np.asarray(look, float), 6).tolist()
+    pose_key = np.round(np.asarray(qpos0, float), 6).tolist() if look is None else None
+    raw = repr((task, hashlib.sha1(xml.encode()).hexdigest() if xml else None, bool(board_fixtures), look_key, dist,
+                float(elevation), pose_key, code, os.environ.get("ASSEMBLENIST_ROBOT"), os.environ.get("ASSEMBLENIST_LAYOUT")))
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
 def build_model(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, board_fixtures=True):
-    """The scene's model with the zoom camera (the last one)."""
+    """The scene's model with the zoom camera (the last one). The scene's XML takes seconds to make and compile, so the
+    compiled model is kept on disk (MODEL_CACHE, model_key) and loaded from there next time."""
+    import os
+    from pathlib import Path
     import mujoco
+    cache = Path(MODEL_CACHE or Path(os.environ.get("XDG_CACHE_HOME", Path.home()/".cache"))/"assembly_nist_zoom")
+    path = cache/(model_key(task, qpos0, xml, look, dist, elevation, board_fixtures)+".mjb")
+    if path.exists():
+        try:
+            return mujoco.MjModel.from_binary_path(str(path))
+        except Exception:
+            pass
     xml = scene_xml(task, board_fixtures) if xml is None else xml
     spec = mujoco.MjSpec.from_string(xml)
-    pos, xyaxes = camera_frame(mujoco.MjModel.from_xml_string(xml), qpos0, task, look, dist, elevation)
-    spec.worldbody.add_camera(name="zoom_view", pos=pos.tolist(), xyaxes=xyaxes.tolist(), fovy=45)
-    return spec.compile()
+    spec.worldbody.add_camera(name="zoom_view", pos=[0.0, 0.0, 1.0], fovy=45)
+    mjm = spec.compile()                               # (once: the camera placed after, in the compiled model)
+    pos, xyaxes = camera_frame(mjm, qpos0, task, look, dist, elevation)
+    x, y = np.asarray(xyaxes[:3], float), np.asarray(xyaxes[3:], float)
+    R = np.column_stack([x, y, np.cross(x, y)])
+    q = np.empty(4)
+    mujoco.mju_mat2Quat(q, R.reshape(-1))
+    c = mjm.ncam-1
+    mjm.cam_pos[c], mjm.cam_quat[c] = pos, q
+    mjm.cam_pos0[c], mjm.cam_mat0[c] = pos, R.reshape(-1)
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        mujoco.mj_saveModel(mjm, str(tmp), None)
+        tmp.replace(path)
+    except OSError:
+        pass
+    return mjm
 
 
 def zoom_video(task, qpos, success, done_at, dt, out, out_w=1920, out_h=1080, fps=30, speed=0.5, hold_s=1.0,

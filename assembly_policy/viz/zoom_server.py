@@ -37,6 +37,7 @@ import numpy as np  # noqa: E402
 
 HEADER = 8
 FPS = 30.0
+_LEVELS = {}            # (model key, grid side) -> the levels: kept for the next rollouts of the same scene (the last two)
 
 
 def say(**kw):
@@ -49,11 +50,13 @@ class Grid:
     def __init__(self, task, qpos, success, done_at, dt, label="", xml=None, mocap=None, look=None, dist=None,
                  elevation=-35.0, board_fixtures=True, done=0.995, hold_s=1.0):
         import torch
-        from .zoom_grid import LEVELS, Level, build_model, grid_order
+        from .zoom_grid import LEVELS, Level, build_model, grid_order, model_key
         T, N, nq = qpos.shape
         side = int(math.ceil(math.sqrt(N)));side += side % 2
-        mjm = build_model(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures)
-        assert mjm.nq == nq, (mjm.nq, nq)
+        key = (model_key(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures), side)
+        levels = _LEVELS.pop(key, None)
+        mjm = None if levels else build_model(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures)
+        assert mjm is None or mjm.nq == nq, (mjm.nq, nq)
         pad = side*side-N
         self.q = torch.as_tensor(np.concatenate([qpos, np.repeat(qpos[:, :1], pad, 1)], 1) if pad else qpos,
                                  dtype=torch.float32, device="cuda")
@@ -63,13 +66,39 @@ class Grid:
         self.real = torch.as_tensor(np.arange(side*side) < N, device="cuda")
         if mocap is not None and pad:
             mocap = np.concatenate([mocap, np.repeat(mocap[:1], pad, 0)], 0)
+        if levels:                  # (the same scene and grid as before: only the episodes' tray poses change)
+            for L in levels:
+                if L is not None:
+                    L.reuse(mocap)
+        else:                       # (built when first needed, or one a frame in the background: build_next)
+            levels = [None]*len(LEVELS)
         order = grid_order(side)
-        self.levels = [Level(mjm, mjm.ncam-1, W, H, min(g or side, side), order, side, mocap) for W, H, g in LEVELS]
+        self.make = lambda i: Level(mjm, mjm.ncam-1, LEVELS[i][0], LEVELS[i][1], min(LEVELS[i][2] or side, side), order,
+                                    side, mocap)
+        self.levels = levels
+        _LEVELS[key] = levels
+        while len(_LEVELS) > 2:
+            _LEVELS.pop(next(iter(_LEVELS)))
         self.T, self.N, self.side, self.dt, self.task, self.label = T, N, side, dt, task, label
         sim_end = min(float(torch.quantile(self.end[:N].float(), done))*dt+1.0, float(self.end[:N].max())*dt)
         self.loop = sim_end+hold_s                          # (a loop, simulated seconds: the episodes end, then hold)
         self.sim_end = sim_end
         self.tile_aspect = LEVELS[0][0]/LEVELS[0][1]
+
+    def specs(self):
+        """The levels as pick_level wants them (built or not)."""
+        from types import SimpleNamespace
+        from .zoom_grid import LEVELS
+        return [L if L is not None else SimpleNamespace(W=W, H=H, g=min(g or self.side, self.side), side=self.side)
+                for L, (W, H, g) in zip(self.levels, LEVELS)]
+
+    def build_next(self):
+        """One level not built yet (the background, between frames); False when all are."""
+        for i, L in enumerate(self.levels):
+            if L is None:
+                self.levels[i] = self.make(i)
+                return True
+        return False
 
     def info(self):
         return dict(ready=True, side=self.side, n=self.N, succeeded=int(self.succ[:self.N].sum()), task=self.task,
@@ -86,11 +115,33 @@ class Grid:
         qnow = self.q[idx, torch.arange(self.side*self.side, device="cuda")]
         ended = (self.end <= step) & self.real
         ky = k*(h/w)*self.tile_aspect
-        lvl = pick_level(self.levels, k, ky, w)
+        specs = self.specs()
+        i = next(j for j, L in enumerate(specs) if L is pick_level(specs, k, ky, w))
+        if self.levels[i] is None:
+            self.levels[i] = self.make(i)
+        lvl = self.levels[i]
         g = lvl.g
         origin = (math.floor(y+ky/2-g/2), math.floor(x+k/2-g/2))      # (the block around the view's centre)
         img = view_at(lvl.render(qnow, (ended | known) & self.real, self.succ, origin), lvl, x, y, k, w, h)
         return img, int((ended & self.succ).sum()), int(ended.sum()), t
+
+
+def warm_up():
+    """Load the renderer's GPU kernels now (a tiny scene), not on the first rollouts' frame."""
+    try:
+        import mujoco
+        import mujoco_warp as mjw
+        m = mujoco.MjModel.from_xml_string('<mujoco><worldbody><light pos="0 0 2"/><camera name="c" pos="0 -1 .5" '
+                                           'xyaxes="1 0 0 0 .5 1"/><geom type="box" size=".1 .1 .1"/></worldbody></mujoco>')
+        mm, d = mjw.put_model(m), mjw.make_data(m, nworld=1)
+        rc = mjw.create_render_context(m, nworld=1, cam_res=(32, 18), render_rgb=True, render_depth=False, cam_active=[0],
+                                       use_shadows=True)
+        mjw.kinematics(mm, d);mjw.camlight(mm, d);mjw.refit_bvh(mm, d, rc);mjw.render(mm, d, rc)
+        import torch
+        torch.zeros(1, device="cuda")
+        from .zoom_grid import view_at  # noqa: F401
+    except Exception as e:      # (only a warm-up)
+        print("warm-up:", e, file=sys.stderr, flush=True)
 
 
 def cell_state(c):
@@ -171,6 +222,7 @@ def main():
         commands.put('{"cmd": "quit"}')
     threading.Thread(target=read, daemon=True).start()
     grid, clock, paused_at, restart, frame_no, known = None, time.monotonic(), None, ctrl[8], 0, False
+    warm_up()
     say(status="worker ready")
     while True:
         try:
@@ -220,6 +272,7 @@ def main():
         head[2:8] = (w, h, t, succeeded, ended, known)
         head[1] = slot
         head[0] = frame_no
+        grid.build_next()
         time.sleep(max(0.0, 1.0/FPS-(time.monotonic()-t0)))
 
 
