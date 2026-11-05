@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +20,8 @@ MESH_DIR = ROOT / "assets/meshes"
 
 # Board mesh spans x,y in [-0.384, 0] and z in [0.0116, 0.0206] in the scene frame.
 BOARD_HALF = 0.192
-BOARD_CENTER_WORLD_X = 0.50
+from .robot_spec import ROBOT
+BOARD_CENTER_WORLD_X = ROBOT.board_center_x     # Panda: 0.5 m; the Piper on its pedestal: 0.265 m
 SCENE_TO_WORLD = np.array([BOARD_CENTER_WORLD_X + BOARD_HALF, BOARD_HALF, -0.0116])
 BOARD_TOP_WORLD_Z = 0.0206 - 0.0116
 
@@ -37,6 +38,12 @@ class Task:
     params: dict = field(default_factory=dict)
     # success keypoints in part frame (metres); assembled = coincident with fixture-frame copies
     keypoints: tuple = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.02))
+    # a disassembly task: the part starts in the board (its fixture, as the assembly's) and is put back in this kitted
+    # task's tray slot (kit_tray.py); goal_pose
+    slot: str = ""
+    # a pick-up task ("<task>-lift"): this kitted task's part, waiting in the movable tray (movable_tray.py), lifted
+    # movable_tray.LIFT_HEIGHT straight up out of its slot; its goal depends on where the tray is (movable_tray.lift_goal)
+    pick: str = ""
 
 
 def _rod(n, mm, hole_asset="round_hole", hole_scene=None):
@@ -82,10 +89,17 @@ GEAR_TASKS = ("Gs", "Gm", "Gl")
 NUT_TASKS = ("N4", "N8", "N12", "N16")
 CONNECTOR_TASKS = ("BNC", "DSUB", "RJ45", "USB", "WP")
 ALL_TASKS = tuple(TASKS)
+# disassembly ("<task>-out"): a kitted part (kit_tray.KITTED) out of the board and back into its tray's slot
+KITTED_TASKS = INSERTION_TASKS + GEAR_TASKS
+TASKS.update({f"{n}-out": replace(TASKS[n], name=f"{n}-out", slot=n) for n in KITTED_TASKS})
+OUT_TASKS = tuple(f"{n}-out" for n in KITTED_TASKS)
+# pick-up ("<task>-lift"): a part out of the movable tray's slot and lifted (movable_tray.TASKS_IN_TRAY)
+LIFT_TASKS = tuple(f"{n}-lift" for n in ("R16", "P16", "Gl"))
+TASKS.update({n: replace(TASKS[n[:-5]], name=n, pick=n[:-5]) for n in LIFT_TASKS})
 
 # named task sets
 TASK_SETS = {"all20": ALL_TASKS, "ins8": INSERTION_TASKS, "gears": GEAR_TASKS, "nuts": NUT_TASKS,
-             "connectors": CONNECTOR_TASKS}
+             "connectors": CONNECTOR_TASKS, "out11": OUT_TASKS, "lift3": LIFT_TASKS}
 
 
 def resolve_tasks(spec: str):
@@ -99,7 +113,7 @@ def resolve_tasks(spec: str):
     return names
 
 # Static fixtures present on the board in every single-pair episode: (mesh stem, scene prim).
-BOARD_FIXTURES = {t.fixture_scene: t.fixture_asset for t in TASKS.values()}
+BOARD_FIXTURES = {t.fixture_scene: t.fixture_asset for t in TASKS.values() if not t.slot}
 
 
 def manifest():
@@ -110,6 +124,18 @@ def scene_pose(prim: str):
     """(pos_world, quat_wxyz) of a scene prim mapped to the robot world frame."""
     entry = manifest()["scene"][prim]
     return np.asarray(entry["pos"]) + SCENE_TO_WORLD, np.asarray(entry["quat_wxyz"], dtype=float)
+
+
+def goal_pose(task: Task):
+    """(pos_world, quat_wxyz) of the task's part where it succeeds: assembled on the board, or (a disassembly task)
+    waiting in its tray slot."""
+    if task.slot:
+        from .kit_tray import slot_pose
+        return slot_pose(task.slot)
+    if task.pick:           # (a placeholder: the environments set each episode's goal from its tray, movable_tray.lift_goal)
+        from .movable_tray import TrayPose, lift_goal
+        return lift_goal(task.pick, TrayPose(BOARD_CENTER_WORLD_X, 0.0, 0.0))
+    return scene_pose(task.part_scene)
 
 
 def load_obj(stem: str):
@@ -124,4 +150,4 @@ def load_obj(stem: str):
 
 # where reset banks and runs are written (override with $ASSEMBLENIST_DATA)
 DATA_DIR = Path(os.environ.get("ASSEMBLENIST_DATA", ROOT / "data"))
-BANK_DIR = DATA_DIR / "banks"
+BANK_DIR = DATA_DIR / ("banks" if ROBOT.name == "panda" else f"banks_{ROBOT.name}")   # (its robot's states)

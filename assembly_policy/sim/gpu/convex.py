@@ -5,7 +5,8 @@ pieces(task, geometry) -> (part pieces, fixture pieces), each a list of (vertice
 in the part's / fixture's frame. geometry:
   mjfit   threads swept from ISO profiles by mjfit (github.com/younghyopark/mjfit): the bolt a threaded rod from the
           head's top to its chamfered tip, the nut a hex with its thread; their helices in the phase of the plugin's
-          thread SDFs (threads.py), so the assembled pose is threaded as it is on the CPU
+          thread SDFs (threads.py), so the assembled pose is threaded as it is on the CPU; USB the socket's shell
+          opening and tongue as an mjfit hole with an island, and the plug that fits it (usb_pieces)
   none    no pieces (the SDF geoms are left out)
 """
 from __future__ import annotations
@@ -30,6 +31,8 @@ def pieces(task, geometry="mjfit"):
     fam = TASKS[task].family
     if geometry == "mjfit" and fam == "nut":
         return thread_pieces(task)
+    if geometry == "mjfit" and task == "USB":
+        return usb_pieces()
     raise NotImplementedError(f"convex pieces of {task} ({geometry})")
 
 
@@ -71,6 +74,17 @@ def _body_pieces(m, body):
         else:
             raise NotImplementedError(f"mjfit geom type {t}")
         out.append((v, m.geom_pos[g].copy(), m.geom_quat[g].copy()))
+    return out
+
+
+def _geom_pieces(m, names):
+    """(vertices, pos, quat wxyz) of a compiled model's mesh geoms, in their body's frame."""
+    out = []
+    for n in names:
+        g = m.geom(n)
+        k = m.geom_dataid[g.id]
+        out.append((m.mesh_vert[m.mesh_vertadr[k]:m.mesh_vertadr[k] + m.mesh_vertnum[k]].astype(np.float64),
+                    g.pos.copy(), g.quat.copy()))
     return out
 
 
@@ -174,6 +188,53 @@ def thread_pieces(task):
     cache.parent.mkdir(parents=True, exist_ok=True)
     np.savez(cache, nut=np.array(nut, dtype=object), bolt=np.array(bolt, dtype=object))
     return nut, bolt
+
+
+# USB-A (usb_a_socket.obj, fixture frame): the socket shell's opening (x, y), its tongue (x, y, centre), the cavity's
+# floor and the top of the shell and tongue, the socket block around them (x, y), and the top of the plug's shell
+USB_OPENING = (0.00512, 0.0125)
+USB_TONGUE = (0.00178, 0.01133, (-0.00091, -0.000025))
+USB_FLOOR, USB_TOP, USB_PLUG_TOP = 0.0341, 0.0418, 0.0455
+USB_BLOCK = (0.016, 0.018)
+
+
+@functools.lru_cache(maxsize=None)
+def usb_pieces():
+    """mjfit plug (part frame) and socket (fixture frame) of USB: the socket's opening with its tongue as a hole with
+    an island in the socket block, and the plug that fits it with CLEARANCE all round (a pocket around the tongue),
+    seated at the assembled pose (the part frame is the fixture frame there). The meshes do not fit at that pose:
+    their plug reaches 0.7 mm below the cavity's floor and 0.6 mm into the shell's side. Below the cavity the
+    socket is the task model's proxies, above the plug's shell the plug is the model's housing proxies."""
+    import mujoco
+    import mjfit
+    from mjfit import shapes
+    from ..scene import build_xml
+    thick, length = USB_TOP - USB_FLOOR, USB_PLUG_TOP - USB_FLOOR - CLEARANCE
+    w, h, centre = USB_TONGUE
+    xml = mjfit.peg(hole=shapes.rect(*USB_OPENING), islands=[shapes.rect(w, h, center=centre)], clearance=CLEARANCE,
+                    peg_length=length, plate=shapes.rect(*USB_BLOCK), plate_thickness=thick, center=False,
+                    standalone=False)
+    m = mujoco.MjModel.from_xml_string(xml)
+    identity = np.array([1.0, 0.0, 0.0, 0.0])
+    socket = _transform(_body_pieces(m, "plate"), np.array([0.0, 0.0, USB_FLOOR + thick / 2]), identity)
+    plug = _transform(_body_pieces(m, "peg"), np.array([0.0, 0.0, USB_FLOOR + CLEARANCE + length / 2]), identity)
+    # the task model's proxies: the socket's below the block's cavity part, and a box up to the floor; the housing
+    tm = mujoco.MjModel.from_xml_string(build_xml("USB"))
+    def below(g, z):
+        v, p, q = _geom_pieces(tm, [g])[0]
+        return (v @ _mat(q).T + p)[:, 2].max() <= z
+    fixture, part = tm.body("fixture").id, tm.body("part").id
+    proxies = [tm.geom(g).name for g in range(tm.ngeom) if tm.geom_bodyid[g] == fixture
+               and tm.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and tm.geom_contype[g] & 32]
+    lower = [n for n in proxies if below(n, 0.0283)]
+    z0 = max((_geom_pieces(tm, [n])[0][0] @ _mat(tm.geom(n).quat).T + tm.geom(n).pos)[:, 2].max() for n in lower)
+    bx, by = USB_BLOCK[0] / 2, USB_BLOCK[1] / 2
+    box = np.array([[x, y, z] for x in (-bx, bx) for y in (-by, by) for z in (z0, USB_FLOOR)])
+    socket += _geom_pieces(tm, lower) + [(box, np.zeros(3), identity)]
+    housing = [tm.geom(g).name for g in range(tm.ngeom) if tm.geom_bodyid[g] == part
+               and tm.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and not below(tm.geom(g).name, USB_PLUG_TOP)]
+    plug += _geom_pieces(tm, housing)
+    return plug, socket
 
 
 def _mat_quat(R):

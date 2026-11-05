@@ -22,6 +22,7 @@ import warp as wp
 
 from ..scene import THREAD, PhysicsConfig, build_xml
 from . import warp_sdf
+from .base import PART_Q
 
 CONTACT_WORDS = 28        # MMP_Contact4: 112 bytes
 
@@ -51,9 +52,9 @@ def sdf_xml(task, pcfg: PhysicsConfig):
 
 
 @wp.kernel
-def _gather(src: wp.array2d(dtype=float), env: wp.array(dtype=int), qpos: wp.array2d(dtype=float)):
+def _gather(src: wp.array2d(dtype=float), env: wp.array(dtype=int), qpos: wp.array2d(dtype=float), part: int):
     w, k = wp.tid()
-    qpos[w, k] = src[env[w], 9 + k]
+    qpos[w, k] = src[env[w], part + k]
 
 
 @wp.kernel
@@ -166,7 +167,7 @@ class SdfContacts:
         src = wp.from_torch(self.qpos_src)
         offset = 0
         for t in self.tasks:
-            wp.launch(_gather, (len(t.env_ids), 7), inputs=[src, t.env, t.d.qpos])
+            wp.launch(_gather, (len(t.env_ids), 7), inputs=[src, t.env, t.d.qpos, PART_Q.start])
             kinematics(t.m, t.d)
             mjw.collision(t.m, t.d)
             c = t.d.contact
@@ -205,12 +206,14 @@ class SdfContacts:
 # without turning (a nut dropped through its thread under its own weight, and a policy pushed every nut home);
 # the connectors' grids of thin walls are not distances away from their surfaces, so an overlap is twice its
 # shallower depth, and the plugs need many contacts around their shells (USB 9% with 4, 40% with 8, 71% with 32;
-# MuJoCo Warp's contacts 82%) - but BNC's round bayonet fewer (99% with 8, 92% with 32)
+# MuJoCo Warp's contacts 82%). BNC too: with 8 contacts (16 seeds) its plug, pushed down with 5-50 N, went through the
+# socket's floor and studs (its pretrained policy's 99%, 92% with 32, were partly such pushes - sim/bayonet.py); with 32
+# the locked plug holds 100 N (0.2 mm)
 FAMILY_SETTINGS = {
     "nut": dict(seeds=32, thread_contacts=True),
     "connector": dict(seeds=32, contacts=32, shallow_overlap=True),
 }
-TASK_SETTINGS = {"BNC": dict(seeds=16, contacts=8)}
+TASK_SETTINGS = {}
 
 
 class SdfDcdContacts:

@@ -90,3 +90,46 @@ class ActorCritic(nn.Module):
 
     def value(self, pts, prop):
         return self.critic(pts, self.norm(prop)).squeeze(-1)
+
+
+class StudentActor(nn.Module):
+    """A recurrent student for distillation (distill.py): the teacher's actor (SimBa on points + proprio) with a GRU
+    as a residual after its input layer, and extra inputs (the perception's grasp flag). Its recurrent and extra paths
+    start at zero, so a student copied from a teacher (from_teacher) acts exactly as the teacher on its own inputs."""
+
+    def __init__(self, n_pts, proprio_dim=150, act_dim=8, extra_dim=1, gru=256, max_std=2.0, min_std=1e-3):
+        super().__init__()
+        self.norm = RunningNorm(proprio_dim)
+        self.actor = SimBa(n_pts, proprio_dim, act_dim)
+        hidden = self.actor.inp.out_features
+        self.extra = nn.Linear(extra_dim, hidden)
+        self.gru = nn.GRUCell(hidden, gru)
+        self.mem = nn.Linear(gru, hidden)
+        for m in (self.extra, self.mem):
+            nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
+        self.log_std = nn.Parameter(torch.zeros(act_dim), requires_grad=False)
+        self.log_std_max = float(torch.log(torch.tensor(max_std)))
+        self.log_std_min = float(torch.log(torch.tensor(min_std)))
+        self.extra_dim, self.gru_dim = extra_dim, gru
+
+    @classmethod
+    def from_teacher(cls, teacher: ActorCritic, n_pts, proprio_dim, act_dim, **kw):
+        s = cls(n_pts, proprio_dim, act_dim, **kw)
+        s.actor.load_state_dict(teacher.actor.state_dict())
+        s.norm.load_state_dict(teacher.norm.state_dict())
+        s.log_std.data.copy_(teacher.log_std.data)
+        return s
+
+    def std(self):
+        return self.log_std.clamp(self.log_std_min, self.log_std_max).exp()
+
+    def init_h(self, n, device):
+        return torch.zeros(n, self.gru_dim, device=device)
+
+    def step(self, pts, prop, extra, h):
+        """One control step: (action mean, next hidden state)."""
+        a = self.actor
+        x = a.inp(torch.cat([a.enc(pts), self.norm(prop)], -1)) + self.extra(extra)
+        h = self.gru(x, h)
+        x = x + self.mem(h)
+        return a.head(a.ln(a.blocks(x))), h

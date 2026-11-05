@@ -14,6 +14,14 @@ task) and the success-guided sampler draws each one's starts from its task's ban
 """
 from __future__ import annotations
 
+import os
+import sys
+
+if "--robot" in sys.argv[:-1]:      # the simulation modules' robot (sim/robot_spec.py), set before they load
+    os.environ["ASSEMBLENIST_ROBOT"] = sys.argv[sys.argv.index("--robot") + 1]
+if "--layout" in sys.argv[:-1]:     # and where it stands relative to the board (sim/layout.py)
+    os.environ["ASSEMBLENIST_LAYOUT"] = sys.argv[sys.argv.index("--layout") + 1]
+
 import argparse
 import dataclasses
 import json
@@ -28,9 +36,12 @@ import torch
 
 from .rl.nets import ActorCritic
 from .rl.obs import PointTables
+from .rl.obs_noise import ObsNoise
 from .sim.resets import FAMILIES
 from .rl.sampler import ResetSampler
-from .sim.env import HISTORY, PROPRIO_DIM, EnvConfig, parse_scales
+from .sim.env import HISTORY, PREV_ARM, PROPRIO_DIM, EnvConfig, parse_scales
+from .sim.layout import LAYOUT
+from .sim.robot_spec import ROBOT
 from .sim.gpu import gpu_devices
 from .sim.tasks import BANK_DIR, FINE_STEP_COST, ROOT, STEP_COST, TASKS, resolve_tasks
 from .rl.vecenv import LocalVecEnv
@@ -42,6 +53,10 @@ def parse(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--tasks", default="all20", help="all20 (default), or a task set / '+'-separated list")
+    ap.add_argument("--task-share", default="", help="fractions of the environments for single tasks on a GPU backend, "
+                                                     "e.g. 'USB:0.3' (the other tasks share the rest equally)")
+    ap.add_argument("--init-from", default=None, help="start a new run from this checkpoint's weights (model_*.pt or "
+                                                      "checkpoint.pt; not its optimizer, iteration or sampler)")
     ap.add_argument("--bank-dir", default=str(BANK_DIR))
     ap.add_argument("--envs", type=int, default=8192)
     ap.add_argument("--iters", type=int, default=10000)
@@ -67,7 +82,12 @@ def parse(argv=None):
     ap.add_argument("--bank-per-family", type=int, default=640,
                     help="training entries per (task, reset family); 640 x 5 x 20 = 64,000 entries (0 = all)")
     # environment
-    ap.add_argument("--action-scale-joints", default="0.05+0.05+0.05+0.06+0.07+0.1+0.17",
+    ap.add_argument("--robot", default=ROBOT.name, choices=("panda", "piper"),
+                    help="the robot (sim/robot_spec.py): the Franka Panda, or the AgileX Piper on its pedestal")
+    ap.add_argument("--layout", default=LAYOUT,
+                    help="where the robot stands relative to the board (sim/layout.py): nominal, or a calibrated cell "
+                         "in assets/layouts (piper_real); use a bank made for it (tools/relayout_banks.py)")
+    ap.add_argument("--action-scale-joints", default="+".join(f"{x:g}" for x in ROBOT.action_scale_joints),
                     help="rad per unit action for each arm joint ('+'-separated)")
     ap.add_argument("--cost-coef", type=float, default=2e-5, help="control cost c (actions, joint speeds, torques)")
     ap.add_argument("--action-rate-coef", type=float, default=1e-4,
@@ -80,6 +100,9 @@ def parse(argv=None):
     ap.add_argument("--backend", default="mujoco", choices=("mujoco", "mjwarp", "mmp", "wm"),
                     help="simulator: CPU MuJoCo (local threads or remote workers) or a GPU backend (sim/gpu)")
     ap.add_argument("--backend-kw", default="{}", help="JSON options of the GPU backend")
+    ap.add_argument("--mix", default="", help='other simulators for a share of the environments, on the last of --gpus: '
+                    '"mjwarp:0.25" (several: comma separated); a GPU backend only')
+    ap.add_argument("--mix-kw", default="{}", help="the mixed simulators' JSON options")
     ap.add_argument("--eval-backend", default=None, help="the background evaluations' simulator (default: --backend)")
     ap.add_argument("--eval-backend-kw", default=None, help="its JSON options (default: --backend-kw)")
     ap.add_argument("--gpus", default="0",
@@ -97,12 +120,48 @@ def parse(argv=None):
     ap.add_argument("--keep-every", type=int, default=500, help="also keep model_<it>.pt every this many iterations")
     ap.add_argument("--no-eval", action="store_true", help="do not evaluate kept checkpoints in the background")
     ap.add_argument("--eval-threads", type=int, default=4)
+    ap.add_argument("--kit-tray", action="store_true",
+                    help="the kitting trays beside the board (sim/kit_tray.py; banks: scripts/add_tray_banks.py)")
+    ap.add_argument("--movable-tray", action="store_true",
+                    help="the movable tray (sim/movable_tray.py) at each bank state's place (its banks' 'tray' arrays: "
+                         "build_banks.py --movable-tray); the board as the real one; the pick-up tasks (lift3) need it")
+    ap.add_argument("--horizon-s", type=float, default=None, help="episode length [s] (default: EnvConfig's, 15)")
+    ap.add_argument("--obs-noise", type=float, default=0.0,
+                    help="scale of the perception errors on the policy's observed poses (rl/obs_noise.py; 0: none)")
+    ap.add_argument("--obs-noise-profile", default="basic", choices=("basic", "real", "real_lock", "real_start", "real_held"),
+                    help="the perception errors' model (rl/obs_noise.py): basic, or real (the real cell's measured "
+                         "errors: arm bias and drift, late, flipped and dropped part poses)")
+    ap.add_argument("--force-limit", type=float, default=None,
+                    help="the TCP force that ends an episode as unsafe [N] (default: the robot's, robot_spec)")
+    ap.add_argument("--force-clamp", type=float, default=0.0,
+                    help="clamp the joint targets' lead so the arm pushes its TCP with at most this many N (env.py)")
+    ap.add_argument("--clamp-near-z", type=float, default=0.0,
+                    help="the force clamp only near contact: the TCP below this world z, ... (env.py; 0: always)")
+    ap.add_argument("--arm-kd-max", type=float, default=0.0, help="cap the arm's PD damping (MIT mode: 5)")
+    ap.add_argument("--force-anneal", default="",
+                    help="START:ITERS: the force limit falls linearly from START [N] to --force-limit over the first ITERS "
+                         "iterations (a policy trained with a higher limit learns to press less)")
+    ap.add_argument("--track-anneal", type=float, default=0.0,
+                    help="ITERS: with --obs-noise-profile real_lock or real_start, the share of episodes whose part the camera keeps "
+                         "tracking falls linearly from 1 to 0 over the first ITERS iterations (then: seen once, at the "
+                         "start; 0: never tracked)")
+    ap.add_argument("--track-start", type=float, default=1.0,
+                    help="the tracked share at the curriculum's start (--track-anneal: it falls from this to 0)")
+    ap.add_argument("--slip-cost", type=float, default=0.0, help="cost per step of a held part's motion in the gripper, per mm "
+                    "and degree (env.py slip_cost)")
+    ap.add_argument("--tcp-speed-cost", type=float, default=0.0, help="cost per step of the TCP above --tcp-speed-limit: this x "
+                    "(speed / limit - 1)^2 (env.py tcp_speed_cost; GPU backends)")
+    ap.add_argument("--tcp-speed-limit", type=float, default=0.15, help="m/s (env.py tcp_speed_limit)")
+    ap.add_argument("--safety-penalty", type=float, default=0.0,
+                    help="reward lost by an episode that ends as a safety failure (env.py; 1: a success's worth)")
     ap.add_argument("--max-hours", type=float, default=1e9, help="save and exit after this wall time")
     return ap.parse_args(argv)
 
 
-def load_banks(tasks, bank_dir, per_family=0):
-    """Pooled training bank: states, task ids, family ids (first per_family entries of each (task, family))."""
+def load_banks(tasks, bank_dir, per_family=0, movable_tray=False):
+    """Pooled training bank: states, task ids, family ids (first per_family entries of each (task, family)). With the
+    movable tray each state row ends in its tray pose (4 more columns, [x, y, yaw, base_z]: the environments' set_states
+    takes them off), parked for a bank without one."""
     S, T, F = [], [], []
     for k, t in enumerate(tasks):
         z = np.load(Path(bank_dir) / f"{t}_train.npz")
@@ -112,7 +171,13 @@ def load_banks(tasks, bank_dir, per_family=0):
             keep[:] = False
             for f in np.unique(fam):
                 keep[np.nonzero(fam == f)[0][:per_family]] = True
-        S.append(z["states"][keep]); F.append(fam[keep]); T.append(np.full(keep.sum(), k))
+        states = z["states"][keep]
+        if movable_tray:
+            from .sim.movable_tray import PARKED
+            tray = z["tray"][keep] if "tray" in z.files else np.tile([PARKED.x, PARKED.y, PARKED.yaw, PARKED.base_z],
+                                                                       (len(states), 1))
+            states = np.concatenate([states, tray], 1)
+        S.append(states); F.append(fam[keep]); T.append(np.full(keep.sum(), k))
     return np.concatenate(S), np.concatenate(T), np.concatenate(F)
 
 
@@ -126,16 +191,30 @@ class Trainer:
         self.tasks = resolve_tasks(a.tasks)
         self.run = Path(a.run_dir)
         self.run.mkdir(parents=True, exist_ok=True)
-        self.bank_S, self.bank_T, self.bank_F = load_banks(self.tasks, a.bank_dir, a.bank_per_family)
+        self.bank_S, self.bank_T, self.bank_F = load_banks(self.tasks, a.bank_dir, a.bank_per_family, a.movable_tray)
         print(f"[train] {len(self.tasks)} tasks, {len(self.bank_S)} reset-bank entries", flush=True)
         np.random.seed(a.seed); torch.manual_seed(a.seed)
         self.sampler = ResetSampler(len(self.bank_S), a.sampler, a.eps_q, a.history, seed=a.seed)
         self.pts = PointTables(self.tasks, a.n_part, a.n_fix, a.n_grip, device=self.dev)
-        self.model = ActorCritic(self.pts.n_pts, init_std=a.init_std, max_std=a.max_std, min_std=a.min_std).to(self.dev)
+        self.noise = ObsNoise(a.envs, a.obs_noise, self.dev, a.seed, a.obs_noise_profile) if a.obs_noise > 0 else None
+        if self.noise is not None and self.noise.real and a.track_anneal > 0:
+            self.noise.track_p = a.track_start; self.noise.reset()  # (the first episodes: the curriculum's start)
+        self.obs_keys = OBS + (("fix_off",) if self.noise is not None else ()) + (("tray",) if a.movable_tray else ())
+        self.model = ActorCritic(self.pts.n_pts, proprio_dim=HISTORY * PROPRIO_DIM, act_dim=ROBOT.act_dim,
+                                 init_std=a.init_std, max_std=a.max_std, min_std=a.min_std).to(self.dev)
         self.opt = torch.optim.Adam(self.model.parameters(), lr=a.lr)    # one optimizer for actor and critic
         self.lr, self.it, self.transitions = a.lr, 0, 0
         self._children = []                                             # background evaluations
-        self.ecfg = EnvConfig(nthread=a.nthread, cost_coef=a.cost_coef, action_scale_joints=parse_scales(a.action_scale_joints))
+        self.ecfg = EnvConfig(nthread=a.nthread, cost_coef=a.cost_coef, action_scale_joints=parse_scales(a.action_scale_joints),
+                              kit_tray=a.kit_tray, movable_tray=a.movable_tray)
+        if a.horizon_s is not None:
+            self.ecfg.horizon_s = a.horizon_s
+        if a.force_limit is not None:
+            self.ecfg.force_limit = a.force_limit
+        self.ecfg.force_clamp, self.ecfg.arm_kd_max, self.ecfg.clamp_near_z = a.force_clamp, a.arm_kd_max, a.clamp_near_z
+        self.ecfg.safety_penalty = a.safety_penalty
+        self.ecfg.slip_cost = a.slip_cost
+        self.ecfg.tcp_speed_cost, self.ecfg.tcp_speed_limit = a.tcp_speed_cost, a.tcp_speed_limit
         self.args = dict(vars(a), env={k: v for k, v in dataclasses.asdict(self.ecfg).items() if k != "nthread"})
         (self.run / "config.json").write_text(json.dumps(self.args, indent=1))
         self._maybe_resume()
@@ -144,10 +223,12 @@ class Trainer:
         if a.backend != "mujoco":
             from .rl.vecenv import GpuVecEnv, MultiGpuVecEnv, split_tasks
             devices = gpu_devices(a.gpus)
-            tasks = split_tasks(a.envs, len(self.tasks))
-            if len(devices) > 1:
+            share = {self.tasks.index(t): float(f) for t, f in (x.split(":") for x in a.task_share.split(",") if x)}
+            tasks = split_tasks(a.envs, len(self.tasks), share)
+            mix = [(b, devices[-1], json.loads(a.mix_kw), float(f)) for b, f in (x.split(":") for x in a.mix.split(",") if x)]
+            if len(devices) > 1 or mix:
                 self.env = MultiGpuVecEnv(a.backend, self.tasks, tasks, self.ecfg, self._provider, t0, devices=devices,
-                                          gather=self.dev, **json.loads(a.backend_kw))
+                                          gather=self.dev, mix=mix, **json.loads(a.backend_kw))
             else:
                 self.env = GpuVecEnv(a.backend, self.tasks, tasks, self.ecfg, self._provider, t0, device=devices[0],
                                      **json.loads(a.backend_kw))
@@ -171,14 +252,20 @@ class Trainer:
         e = self.sampler.sample(k) if tasks is None else self.sampler.sample_within(tasks, self.bank_T)
         return e, self.bank_S[e], self.bank_T[e]
 
-    def _obs(self, o, ids=None):
+    def _obs(self, o, ids=None, envs=None):
+        """o's rows (ids: these), as tensors; with --obs-noise its poses as perceived by the environments `envs`
+        (default: ids)."""
         sel = (lambda x: x) if ids is None else (lambda x: x[ids])
         f = lambda k, dt=torch.float32: torch.as_tensor(sel(o[k]), dtype=dt, device=self.dev)
-        return dict(prop=f("proprio"), task=f("task", torch.long), tcp_p=f("tcp_p"), tcp_R=f("tcp_R"),
-                    part_p=f("part_p"), part_q=f("part_q"), finger=f("finger"))
+        ob = dict(prop=f("proprio"), task=f("task", torch.long), tcp_p=f("tcp_p"), tcp_R=f("tcp_R"),
+                  part_p=f("part_p"), part_q=f("part_q"), finger=f("finger"))
+        if "tray" in o:
+            ob["tray"] = f("tray")
+        return ob if self.noise is None else self.noise(ob, ids if envs is None else envs)
 
     def _points(self, ob):
-        return self.pts(ob["task"], ob["tcp_p"], ob["tcp_R"], ob["part_p"], ob["part_q"], ob["finger"])
+        return self.pts(ob["task"], ob["tcp_p"], ob["tcp_R"], ob["part_p"], ob["part_q"], ob["finger"], ob.get("fix_off"),
+                        ob.get("tray"))
 
     # ------------------------------------------------------------- checkpoints
     def save(self, keep=False):
@@ -193,8 +280,11 @@ class Trainer:
                 self._evaluate(ck)
 
     def _evaluate(self, ck):
-        """Background evaluation of a kept checkpoint (paper protocol) -> eval/<name>.json."""
+        """Background evaluation of a kept checkpoint (paper protocol) -> eval/<name>.json, with the run's perception
+        errors (--obs-noise, its profile: the camera never tracks the part, as at the curriculum's end)."""
         out = self.run / "eval" / f"{ck.stem}.json"
+        noise = ["--obs-noise", str(self.a.obs_noise), "--obs-noise-profile", self.a.obs_noise_profile] \
+            if self.noise is not None else []
         out.parent.mkdir(parents=True, exist_ok=True)
         log = open(out.with_suffix(".log"), "w")
         self._children.append(subprocess.Popen(
@@ -202,12 +292,19 @@ class Trainer:
              "--bank-dir", str(self.a.bank_dir), "--out", str(out), "--nthread", str(self.a.eval_threads),
              "--backend", self.a.eval_backend or self.a.backend,
              "--backend-kw", self.a.eval_backend_kw or (self.a.backend_kw if not self.a.eval_backend else "{}"),
-             "--gpus", self.a.gpus.split(",")[0] if self.a.gpus != "all" else "0"],
+             "--gpus", self.a.gpus.split(",")[0] if self.a.gpus != "all" else "0", "--robot", self.a.robot, *noise,
+             *(["--movable-tray"] if self.a.movable_tray else []),
+             *(["--horizon-s", str(self.a.horizon_s)] if self.a.horizon_s is not None else [])],
             stdout=log, stderr=subprocess.STDOUT, cwd=str(ROOT), env={**os.environ, "OMP_NUM_THREADS": "2"}))
 
     def _maybe_resume(self):
         p = self.run / "checkpoint.pt"
         if not p.exists():
+            if self.a.init_from:
+                d = torch.load(self.a.init_from, map_location=self.dev, weights_only=False)
+                self.model.load_state_dict(d["model"])
+                self.model.project_()
+                print(f"[train] weights of {self.a.init_from} (iteration {d.get('it')})", flush=True)
             return
         d = torch.load(p, map_location=self.dev, weights_only=False)
         self.model.load_state_dict(d["model"])
@@ -230,7 +327,7 @@ class Trainer:
     def collect(self):
         a, N, T = self.a, self.a.envs, self.a.steps
         rate = a.action_rate_coef if self.it >= a.action_rate_start else 0.0
-        buf = {k: [] for k in OBS}
+        buf = {k: [] for k in self.obs_keys}
         acts, logps, vals, rews, dones, mus, valids = [], [], [], [], [], [], []
         st = dict(done=0, success=0, safety=0, ep_len=[], fam_n=np.zeros(len(FAMILIES)), fam_s=np.zeros(len(FAMILIES)),
                   task_n=np.zeros(len(self.tasks)), task_s=np.zeros(len(self.tasks)), sim=0.0)
@@ -245,9 +342,9 @@ class Trainer:
                 act = dist.sample()
                 logp = dist.log_prob(act).sum(-1)
                 v = self.model.value(pts, ob["prop"])
-                # smoothness term; the previous arm action is the newest proprio frame's columns 22..28
-                prev = ob["prop"].view(N, HISTORY, PROPRIO_DIM)[:, -1, 22:29]
-                rate_pen = (rate * ((act[:, :7] - prev) ** 2).sum(1)).cpu().numpy()
+                # smoothness term; the previous arm action is the newest proprio frame's PREV_ARM columns
+                prev = ob["prop"].view(N, HISTORY, PROPRIO_DIM)[:, -1, PREV_ARM]
+                rate_pen = (rate * ((act[:, :ROBOT.n_arm] - prev) ** 2).sum(1)).cpu().numpy()
             t1 = time.perf_counter()
             r, done, info, final_obs, finished = self.env.step(act.cpu().numpy())
             st["sim"] += time.perf_counter() - t1
@@ -256,10 +353,12 @@ class Trainer:
             ids = np.nonzero(done)[0]
             if len(ids) and info["timeout"][ids].any():   # time-outs bootstrap from the final state's value
                 sel = np.nonzero(info["timeout"][ids])[0]
-                obf = self._obs(final_obs, sel)
+                obf = self._obs(final_obs, sel, envs=ids[sel])
                 with torch.no_grad():
                     r[ids[sel]] += a.gamma * self.model.value(self._points(obf), obf["prop"]).cpu().numpy()
-            for k in OBS:
+            if len(ids) and self.noise is not None:     # (the next episodes' calibration errors)
+                self.noise.reset(ids)
+            for k in self.obs_keys:
                 buf[k].append(ob[k])
             acts.append(act); logps.append(logp); vals.append(v); mus.append(dist.mean)
             rews.append(torch.as_tensor(r, device=self.dev))
@@ -311,7 +410,7 @@ class Trainer:
                 for c0 in range(0, len(idx), a.micro_batch):     # gradient accumulation over micro-batches
                     cidx = idx[c0:c0 + a.micro_batch]
                     w = len(cidx) / len(idx)
-                    ob = {k: flat[k][cidx] for k in OBS}
+                    ob = {k: flat[k][cidx] for k in self.obs_keys}
                     pts = self._points(ob)
                     d = self.model.dist(pts, ob["prop"])
                     logp = d.log_prob(flat["act"][cidx]).sum(-1)
@@ -344,8 +443,14 @@ class Trainer:
         a = self.a
         log_f = open(self.run / "log.jsonl", "a")
         t_start = time.time()
+        final_force = self.ecfg.force_limit
         while self.it < a.iters:
             t0 = time.time()
+            if a.force_anneal:                      # (the environments share self.ecfg)
+                start, iters = (float(x) for x in a.force_anneal.split(":"))
+                self.ecfg.force_limit = start + (final_force - start) * min(1.0, self.it / iters)
+            if self.noise is not None and a.track_anneal > 0:
+                self.noise.track_p = a.track_start * max(0.0, 1.0 - self.it / a.track_anneal)
             try:
                 batch, st = self.collect()
             except (EOFError, ConnectionError, BrokenPipeError) as e:
@@ -355,7 +460,8 @@ class Trainer:
             losses = self.update(batch)
             self.it += 1
             n_ep = max(st["done"], 1)
-            rec = dict(it=self.it, transitions=self.transitions, fps=a.envs * a.steps / (time.time() - t0),
+            rec = dict(it=self.it, transitions=self.transitions, force_limit=self.ecfg.force_limit,
+                       track_p=getattr(self.noise, "track_p", None), fps=a.envs * a.steps / (time.time() - t0),
                        t_sim=st["sim"], t_update=time.time() - t1, lr=self.lr, std=float(self.model.std().mean()),
                        episodes=st["done"], success=st["success"] / n_ep, safety=st["safety"] / n_ep,
                        ep_len=float(np.mean(st["ep_len"])) if st["ep_len"] else 0.0,

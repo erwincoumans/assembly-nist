@@ -62,7 +62,13 @@ def finger_points(n_per_finger, seed=0):
 
 def mating_points(t, n, rng):
     """World-frame surface samples of the mating geometry (fixture; for gears also the two meshed
-    neighbour gears, which are part of the static assembly the gear must mesh with)."""
+    neighbour gears, which are part of the static assembly the gear must mesh with; a disassembly task's tray slot)."""
+    if t.slot:                    # a disassembly task: its tray slot (pocket or pin)
+        from ..sim.kit_tray import slot_points
+        return slot_points(t.slot, n, rng)
+    if t.pick:                    # a pick-up task: its slot in the movable tray, LIFT_HEIGHT up, in the tray's own frame
+        from ..sim.movable_tray import LIFT_HEIGHT, slot_points
+        return slot_points(t.pick, n, rng, lift=LIFT_HEIGHT)            # (PointTables moves it with each episode's tray)
     meshes = []
     v, f = load_obj(t.fixture_asset)
     fpos, fquat = scene_pose(t.fixture_scene)
@@ -83,6 +89,7 @@ class PointTables:
     def __init__(self, task_names, n_part=128, n_fix=128, n_grip=64, seed=0, device="cpu"):
         self.n_part, self.n_fix, self.n_grip = n_part, n_fix, n_grip
         part, fix = [], []
+        self.tray_frame = torch.tensor([bool(TASKS[n].pick) for n in task_names], device=torch.device(device))
         for k, name in enumerate(task_names):
             t = TASKS[name]
             rng = np.random.default_rng(seed + 1000 * k)
@@ -98,20 +105,39 @@ class PointTables:
         self.fix = torch.tensor(np.stack(fix), dtype=torch.float32, device=dev)
         self.left = torch.tensor(base, dtype=torch.float32, device=dev)
         self.right = torch.tensor(right, dtype=torch.float32, device=dev)
+        self.fix_c = self.fix.mean(1)                                          # fix_off's yaw turns about it
         self.n_pts = n_part + n_fix + n_grip
 
     def to(self, device):
-        for k in ("part", "fix", "left", "right"):
+        for k in ("part", "fix", "fix_c", "left", "right", "tray_frame"):
             setattr(self, k, getattr(self, k).to(device))
         return self
 
-    def __call__(self, task, tcp_p, tcp_R, part_p, part_q, finger):
-        """All inputs are torch tensors (B, ...). Returns (B, 3 * n_pts) flattened, scaled."""
+    def __call__(self, task, tcp_p, tcp_R, part_p, part_q, finger, fix_off=None, tray=None):
+        """All inputs are torch tensors (B, ...). Returns (B, 3 * n_pts) flattened, scaled. fix_off (B, 4): the
+        fixture's points seen shifted (x, y, z) and turned (yaw about their centre; obs_noise.py). tray (B, 4): the
+        movable tray's poses (env.tray), which a pick-up task's target points move with."""
         Rt = tcp_R.transpose(1, 2)                                            # world -> tcp
         Rp = quat_to_mat_torch(part_q)
         pw = torch.einsum("bij,bkj->bki", Rp, self.part[task]) + part_p[:, None]
         p_part = torch.einsum("bij,bkj->bki", Rt, pw - tcp_p[:, None])
-        p_fix = torch.einsum("bij,bkj->bki", Rt, self.fix[task] - tcp_p[:, None])
+        fix = self.fix[task]
+        fix_c = self.fix_c[task]
+        if self.tray_frame.any():
+            from ..sim.movable_tray import tray_transform_torch
+            on = self.tray_frame[task]
+            if on.any():
+                assert tray is not None, "pick-up tasks need the tray's poses (env.tray) in the observation"
+                moved = tray_transform_torch(fix, tray.to(fix.dtype))
+                fix = torch.where(on[:, None, None], moved, fix)
+                fix_c = torch.where(on[:, None], moved.mean(1), fix_c)
+        if fix_off is not None:
+            c = fix_c[:, None]
+            cos, sin = torch.cos(fix_off[:, 3, None]), torch.sin(fix_off[:, 3, None])
+            dx, dy = fix[..., 0] - c[..., 0], fix[..., 1] - c[..., 1]
+            fix = torch.stack([c[..., 0] + cos * dx - sin * dy, c[..., 1] + sin * dx + cos * dy, fix[..., 2]], -1) \
+                + fix_off[:, None, :3]
+        p_fix = torch.einsum("bij,bkj->bki", Rt, fix - tcp_p[:, None])
         B = task.shape[0]
         y = torch.zeros(B, 1, 3, device=task.device)
         y[:, 0, 1] = 1.0

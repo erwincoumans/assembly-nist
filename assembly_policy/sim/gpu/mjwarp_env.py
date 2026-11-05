@@ -19,6 +19,7 @@ from ..scene import ARM_KD, ARM_KP, TORQUE_LIMIT, VELOCITY_LIMIT, PhysicsConfig,
 from ..tasks import TASKS
 from . import warp_sdf
 from .base import NQ, NV, GpuAssemblyEnv
+from ..robot import ARM_DOF
 
 
 @wp.kernel
@@ -58,16 +59,18 @@ class _TaskSim:
             ix = Indices(self.mjm)
             f = lambda x: wp.array(np.asarray(x, np.float32), dtype=float)
             self.qadr, self.dadr = wp.array(ix.arm_qpos.astype(np.int32), dtype=int), wp.array(ix.arm_dof.astype(np.int32), dtype=int)
-            self.kp, self.kd, self.tlim = f(ARM_KP), f(ARM_KD), f(TORQUE_LIMIT)
+            kd = np.minimum(ARM_KD, ecfg.arm_kd_max) if ecfg.arm_kd_max > 0 else np.asarray(ARM_KD)   # (as the scene's)
+            self.kp, self.kd, self.tlim = f(ARM_KP), f(kd), f(TORQUE_LIMIT)
             self.vlim = f(np.asarray(VELOCITY_LIMIT) * ecfg.velocity_limit_scale)
             self.viol = wp.zeros(n, dtype=int)
-            self.tau = wp.zeros((n, 7), dtype=float)
+            self.tau = wp.zeros((n, ARM_DOF), dtype=float)
             self.stream = wp.Stream(device)
         # the qpos / qvel layout of every task model is the base's: arm, fingers, part
-        assert self.mjm.nq == NQ and self.mjm.nv == NV and list(ix.arm_qpos) == list(range(7))
-        assert ix.part_qpos == 9 and ix.part_dof == 9
+        assert self.mjm.nq == NQ and self.mjm.nv == NV and list(ix.arm_qpos) == list(range(ARM_DOF))
+        assert ix.part_qpos == ARM_DOF + 2 and ix.part_dof == ARM_DOF + 2
         t = lambda a: wp.to_torch(a)
         self.qpos, self.qvel, self.ctrl = t(self.d.qpos), t(self.d.qvel), t(self.d.ctrl)
+        self.mocap_pos, self.mocap_quat = (t(self.d.mocap_pos), t(self.d.mocap_quat)) if self.mjm.nmocap else (None, None)
         self.warm, self.time = t(self.d.qacc_warmstart), t(self.d.time)
         self.viol_t, self.tau_t = t(self.viol), t(self.tau)
         self.graph = None
@@ -75,10 +78,10 @@ class _TaskSim:
     def _substeps(self):
         import mujoco_warp as mjw
         n = len(self.ids)
-        wp.launch(_zero, (n, 7), inputs=[self.viol, self.tau])
+        wp.launch(_zero, (n, ARM_DOF), inputs=[self.viol, self.tau])
         for _ in range(self.substeps):
             mjw.step(self.m, self.d)
-            wp.launch(_accumulate, (n, 7), inputs=[self.d.qpos, self.d.qvel, self.d.ctrl, self.qadr, self.dadr, self.kp,
+            wp.launch(_accumulate, (n, ARM_DOF), inputs=[self.d.qpos, self.d.qvel, self.d.ctrl, self.qadr, self.dadr, self.kp,
                                                    self.kd, self.tlim, self.vlim, self.viol, self.tau])
 
     def capture(self):
@@ -135,6 +138,21 @@ class MJWarpBackend:
             self.qpos[s.ids_t] = s.qpos
             self.qvel[s.ids_t] = s.qvel
 
+    def set_tray(self, env_ids, tray):
+        """The movable tray's poses of some environments (torch: ids (n,), tray (n, 4) [x, y, yaw, base_z])."""
+        task = torch.as_tensor(self.task, device=self.dev)[env_ids]
+        h = tray[:, 2] / 2
+        pos = torch.stack([tray[:, 0], tray[:, 1], tray[:, 3]], 1)
+        quat = torch.stack([torch.cos(h), torch.zeros_like(h), torch.zeros_like(h), torch.sin(h)], 1)
+        for s in self.sims:
+            sel = torch.nonzero(task == int(self.task[s.ids[0]]))[:, 0]
+            if len(sel) == 0 or s.mocap_pos is None:
+                continue
+            w = self.local_t[env_ids[sel]]
+            s.mocap_pos[w, 0] = pos[sel]
+            s.mocap_quat[w, 0] = quat[sel]
+        wp.synchronize_device(self.device)
+
     def write(self, env_ids, qpos, qvel):
         """Set the state of some environments (torch: ids (n,), qpos (n, 16), qvel (n, 15))."""
         task = torch.as_tensor(self.task, device=self.dev)[env_ids]
@@ -151,9 +169,9 @@ class MJWarpBackend:
         self._gather()
 
     def simulate(self, ctrl):
-        """One control step with the PD targets ctrl (N, 8); returns (velocity violation (N,), mean torques (N, 7))."""
+        """One control step with the PD targets ctrl (N, n + 1); returns (velocity violation (N,), mean torques (N, n))."""
         viol = torch.zeros(self.N, dtype=torch.bool, device=self.dev)
-        tau = torch.zeros(self.N, 7, device=self.dev)
+        tau = torch.zeros(self.N, ARM_DOF, device=self.dev)
         for s in self.sims:
             s.ctrl[:] = ctrl[s.ids_t]
         torch.cuda.current_stream(self.dev).synchronize()
@@ -169,6 +187,8 @@ class MJWarpBackend:
 
 def make_mjwarp_env(task_names, task_of_env, ecfg: EnvConfig, pcfg: PhysicsConfig | None = None, device="cuda:0", **kw):
     pcfg = pcfg or PhysicsConfig(fine_families=ecfg.fine_families, fine_sdf_initpoints=ecfg.fine_sdf_initpoints,
-                                 fine_sdf_iterations=ecfg.fine_sdf_iterations)
+                                 fine_sdf_iterations=ecfg.fine_sdf_iterations, kit_tray=ecfg.kit_tray,
+                                 movable_tray=ecfg.movable_tray,
+                                 arm_kd_max=ecfg.arm_kd_max)
     backend = MJWarpBackend(task_names, task_of_env, ecfg, pcfg, device, **kw)
     return GpuAssemblyEnv(backend, task_names, task_of_env, ecfg, backend.mjm, device)

@@ -3,7 +3,7 @@
 Candidates: random closing axis d and offset; rays from both sides along d hit the part at
 p1, p2 (MuJoCo mj_ray on the part's collision geoms). TCP = midpoint (optionally retracted along
 the approach a, a random direction perpendicular to d), TCP y = d (finger closing axis), z = a.
-Validation: a floating Franka hand (mocap hand body + the real finger joints/actuator) closes on
+Validation: a floating hand of the robot (robot_spec.py; mocap hand body + the real finger joints/actuator) closes on
 the free part under gravity, then shakes; the grasp is kept if the part stays within tolerance
 in the hand frame and both fingers touch it. Libraries are stored per part asset.
 """
@@ -16,16 +16,17 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from .robot import mat_to_quat, quat_to_mat
+from .robot import FINGER_OPEN, mat_to_quat, quat_to_mat
+from .robot_spec import ROBOT
 from .scene import PANDA_XML, TCP_OFFSET, PhysicsConfig, _add, _panda_meshdir, part_geoms_with_mass
 from .tasks import ROOT, TASKS
 
-PAD_OFFSET = 0.0015
-MAX_HALF = 0.04 + PAD_OFFSET - 0.001     # widest graspable half-width
+PAD_OFFSET = ROBOT.pad_offset                    # a pad's face inboard of its finger's opening (Panda 1.5 mm)
+MAX_HALF = FINGER_OPEN + PAD_OFFSET - 0.001     # widest graspable half-width
 
 
 def floating_hand_xml(task_name, cfg: PhysicsConfig | None = None):
-    """Mocap Franka hand with fingers + the task's free part, no gravity on the hand."""
+    """The robot's hand as a mocap body with its fingers + the task's free part, no gravity on the hand."""
     cfg = cfg or PhysicsConfig()
     panda = ET.parse(PANDA_XML).getroot()
     root = ET.Element("mujoco", model=f"grasp_{task_name}")
@@ -34,11 +35,13 @@ def floating_hand_xml(task_name, cfg: PhysicsConfig | None = None):
                   iterations=str(cfg.iterations), ls_iterations=str(cfg.ls_iterations))
     root.append(panda.find("default"))
     asset = ET.SubElement(root, "asset")
+    hand_src = panda.find(".//body[@name='hand']")
+    used = {g.get("mesh") for g in hand_src.iter("geom")
+            if g.get("class") in ("collision", "fingertip_pad_collision_1") and g.get("mesh")}
     for m in panda.find("asset").findall("mesh"):
-        if m.get("name") in ("hand_c",) or m.get("file") == "finger_0.obj":
+        if m.get("name") in used or m.get("file") == "finger_0.obj":
             asset.append(m)
     world = ET.SubElement(root, "worldbody")
-    hand_src = panda.find(".//body[@name='hand']")
     hand = ET.SubElement(world, "body", name="hand", mocap="true", pos="0 0 0.5")
     for g in hand_src.findall("geom"):
         if g.get("class") == "collision":
@@ -74,7 +77,7 @@ def floating_hand_xml(task_name, cfg: PhysicsConfig | None = None):
     eq = ET.SubElement(root, "equality")
     ET.SubElement(eq, "joint", joint1="finger_joint1", joint2="finger_joint2", solimp="0.95 0.99 0.001", solref="0.005 1")
     act = ET.SubElement(root, "actuator")
-    ET.SubElement(act, "general", name="grip", tendon="split", ctrlrange="-0.01 0.04", gainprm=f"{cfg.gripper_kp}",
+    ET.SubElement(act, "general", name="grip", tendon="split", ctrlrange=f"-0.01 {FINGER_OPEN}", gainprm=f"{cfg.gripper_kp}",
                   biasprm=f"0 {-cfg.gripper_kp} {-cfg.gripper_kv}", forcerange=f"{-cfg.gripper_force} {cfg.gripper_force}",
                   biastype="affine")
     return ET.tostring(root, encoding="unicode")
@@ -162,12 +165,12 @@ class GraspSampler:
         mujoco.mj_resetData(m, d)
         hand_pos = mid - Rt @ np.array([0, 0, TCP_OFFSET])
         d.mocap_pos[0] = hand_pos; d.mocap_quat[0] = mat_to_quat(Rt[None])[0]
-        d.qpos[self.fq] = 0.04          # the fully open gripper must not overlap the part
+        d.qpos[self.fq] = FINGER_OPEN   # the fully open gripper must not overlap the part
         d.ctrl[0] = -0.01
         mujoco.mj_forward(m, d)
         if any(c.dist < 0 for c in d.contact[:d.ncon]):
             return None
-        d.qpos[self.fq] = np.clip(half - PAD_OFFSET + 0.003, 0, 0.04)   # start 3 mm outside the part
+        d.qpos[self.fq] = np.clip(half - PAD_OFFSET + 0.003, 0, FINGER_OPEN)   # start 3 mm outside the part
         mujoco.mj_forward(m, d)
         if any(c.dist < 0 for c in d.contact[:d.ncon]):
             return None
@@ -222,7 +225,8 @@ class GraspSampler:
 
 
 def library_path(part_asset):
-    return ROOT / "assets/grasps" / f"{part_asset}.npz"
+    from .robot_spec import ROBOT
+    return ROOT / ("assets/grasps" if ROBOT.name == "panda" else f"assets/grasps_{ROBOT.name}") / f"{part_asset}.npz"
 
 
 def load_library(part_asset):

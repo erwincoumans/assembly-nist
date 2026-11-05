@@ -1,0 +1,11 @@
+{
+  "robot": "piper",
+  "base_height": 0.086,
+  "board_world": [
+    [0.9999904000348325, -0.0013662945813056047, 0.00416330124938686, 0.029275616438443876],
+    [0.0013741206449663734, 0.9999972934020367, -0.001877493290144706, 0.004710497573964357],
+    [-0.004160724772095412, 0.0018831961444725144, 0.9999895709164435, 0.01870225932594231],
+    [0.0, 0.0, 0.0, 1.0]
+  ],
+  "note": "The real Piper cell, calibrated 2026-10-30 from ZED images of the board's ArUco markers, fingertip touches on the board and the measured 30 mm board height (6.2 mm RMS at the markers' distance). base_height: the arm's base above the table. board_world: the nominal board (tasks.SCENE_TO_WORLD) -> the arm's world (its base at (0, 0, base_height)): the real board is 29 mm farther out, 5 mm to the left and its top 27.8 mm above the table (on 20 mm feet). The simulation keeps the board, its fixtures and the trays at their nominal poses and moves the arm instead (layout.py), so the policy's observations stay in the board's frame."
+}

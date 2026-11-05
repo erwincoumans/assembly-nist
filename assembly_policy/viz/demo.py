@@ -11,6 +11,9 @@ fixed camera plus a close-up inset (top right) that follows the gripper without 
 segments play --slow times slower (interpolated) and the scripted moves --fast times faster.
 
 python -m assembly_policy.viz.demo --ckpt checkpoints/e8192_it12650.pt --out demo.mp4 [--seed 0] [--pin 2:N16+3:connector]
+
+--backend simulates on a GPU backend (sim/gpu) instead of CPU MuJoCo, --tasks leaves parts out (e.g. all20 without
+USB: --tasks R4+R8+...).
 """
 from __future__ import annotations
 
@@ -29,12 +32,18 @@ from scipy.spatial import ConvexHull
 
 from ..evaluate import TorchPolicy, env_config
 from .success_videos import loose_starts
-from ..sim.robot import Indices, axis_angle_quat, mat_to_quat, quat_mul, quat_to_mat, solve_ik
+from ..sim.robot import ARM_DOF, FINGER_OPEN, HOME_Q, Indices, axis_angle_quat, mat_to_quat, quat_mul, quat_to_mat, solve_ik
+from ..sim.robot_spec import ROBOT
 from ..sim.scene import _add, build_xml, hull_vertices
 from ..sim.env import BatchedAssemblyEnv
-from ..sim.tasks import ALL_TASKS, BANK_DIR, BOARD_FIXTURES, TASKS, load_obj, scene_pose
+from ..sim.gpu import BACKENDS, gpu_devices, make_env
+from ..sim.gpu.base import NQ, NV
+from ..sim.tasks import BANK_DIR, BOARD_CENTER_WORLD_X, BOARD_FIXTURES, TASKS, load_obj, resolve_tasks, scene_pose
 
 FPS = 25
+ACT = ARM_DOF + 1
+# the scripted moves' heights above a part: the Piper points down only up to ~5 cm above its base (robot_spec.py)
+APPROACH, LIFT = (0.12, 0.08) if ROBOT.name == "panda" else (0.06, 0.04)
 NAMES = {"R4": "4 mm round peg", "R8": "8 mm round peg", "R12": "12 mm round peg", "R16": "16 mm round peg",
          "P4": "4 mm rectangular peg", "P8": "8 mm rectangular peg", "P12": "12 mm rectangular peg",
          "P16": "16 mm rectangular peg", "Gs": "small gear", "Gm": "medium gear", "Gl": "large gear",
@@ -139,19 +148,56 @@ def build_demo_xml(tasks):
 
 
 # ------------------------------------------------------------------ simulation
+class GpuStage:
+    """The one-environment BatchedAssemblyEnv the demo drives, over a GPU backend. Its environments keep their task,
+    so it has one per task; set_states makes the environment of the given task the active one."""
+
+    def __init__(self, tasks, ecfg, backend, device, kw):
+        self.gpu = make_env(backend, tasks, np.arange(len(tasks)), ecfg, device=device, **kw)
+        ref = BatchedAssemblyEnv(tasks[:1], np.zeros(1, np.int64), ecfg)      # state layout and kinematics
+        self.ecfg, self.models, self.sq, self.sf, self.sp, self.spd = ref.ecfg, ref.models, ref.sq, ref.sf, ref.sp, ref.spd
+        self.state = np.zeros((1, ref.nstate))
+        self.i = 0
+        ref.close()
+
+    def set_states(self, env_ids, states, task_ids):
+        self.i = int(task_ids[0])
+        self.gpu.set_states([self.i], states, [self.i])
+        self.state = np.array(states, dtype=float).reshape(1, -1)
+
+    def restore(self, state):
+        self.set_states([0], state, [self.i])
+
+    def observe_torch(self):
+        return {k: v[self.i:self.i + 1] for k, v in self.gpu.observe_torch().items()}
+
+    def step(self, act):
+        a = np.zeros((self.gpu.N, ACT)); a[self.i] = act[0]     # the other environments hold their pose
+        r, done, info = self.gpu.step(a)
+        self.state[0, 1:1 + NQ] = self.gpu.backend.qpos[self.i].cpu().numpy()
+        self.state[0, 1 + NQ:1 + NQ + NV] = self.gpu.backend.qvel[self.i].cpu().numpy()
+        return r[self.i:self.i + 1], done[self.i:self.i + 1], {k: v[self.i:self.i + 1] for k, v in info.items()}
+
+
 class Demo:
     def __init__(self, a):
         self.a = a
-        self.tasks = list(ALL_TASKS)
-        self.pol = TorchPolicy(a.ckpt, self.tasks, a.device, deterministic=not a.stochastic)
-        self.env = BatchedAssemblyEnv(self.tasks, np.zeros(1, np.int64), env_config(self.pol.args, 1))
+        self.tasks = resolve_tasks(a.tasks)
+        ecfg = env_config(torch.load(a.ckpt, map_location="cpu", weights_only=False)["args"], 1)
+        if a.backend == "mujoco":
+            self.pol = TorchPolicy(a.ckpt, self.tasks, a.device, deterministic=not a.stochastic)
+            self.env = BatchedAssemblyEnv(self.tasks, np.zeros(1, np.int64), ecfg)
+        else:
+            device = gpu_devices(a.gpus)[0]
+            self.pol = TorchPolicy(a.ckpt, self.tasks, device, deterministic=not a.stochastic)
+            self.env = GpuStage(self.tasks, ecfg, a.backend, device, json.loads(a.backend_kw))
         e = self.env
         m0 = e.models[0].model
         nq, nv = m0.nq, m0.nv
         self.robot_q = np.setdiff1d(np.arange(1, 1 + nq), e.sp)
         self.robot_v = np.setdiff1d(np.arange(1 + nq, 1 + nq + nv), e.spd)
         sj = e.ecfg.action_scale_joints
-        self.scale = np.asarray(sj, float) if len(sj) else np.full(7, e.ecfg.action_scale)
+        self.scale = np.asarray(sj, float) if len(sj) else np.full(ARM_DOF, e.ecfg.action_scale)
         self.m_ik = mujoco.MjModel.from_xml_string(build_xml("R4")); self.d_ik = mujoco.MjData(self.m_ik)
         self.ix = Indices(self.m_ik)
         self.frames = []          # (stage, state copy, phase: "script" | "policy")
@@ -166,9 +212,12 @@ class Demo:
 
     def step(self, act):
         prev = self.env.state.copy()
-        _, done, info = self.env.step(np.asarray(act, float).reshape(1, 8))
+        _, done, info = self.env.step(np.asarray(act, float).reshape(1, ACT))
         if bool(info["unstable"][0]) or not np.isfinite(self.env.state).all():
-            self.env.state[:] = prev       # keep the last good physics state
+            if isinstance(self.env, GpuStage):     # keep the last good physics state
+                self.env.restore(prev)
+            else:
+                self.env.state[:] = prev
             return None
         self.snap()
         return info
@@ -178,8 +227,8 @@ class Demo:
         for s in range(steps + hold):
             w = min(1.0, (s + 1) / steps); w = w * w * (3 - 2 * w)
             q_des = q0 + w * (q_goal - q0)
-            act = np.zeros(8); act[7] = grip
-            act[:7] = np.clip((q_des - self.env.state[0, self.env.sq]) / self.scale, -4.0, 4.0)
+            act = np.zeros(ACT); act[ARM_DOF] = grip
+            act[:ARM_DOF] = np.clip((q_des - self.env.state[0, self.env.sq]) / self.scale, -4.0, 4.0)
             if self.step(act) is None:
                 return
 
@@ -191,7 +240,7 @@ class Demo:
         e = self.env
         # start: home posture, gripper open, first part's state
         cur = layout[order[0]].copy()
-        cur[e.sq] = np.array([0.0, -0.3, 0.0, -2.2, 0.0, 2.0, 0.785]); cur[e.sf] = 0.04; cur[self.robot_v] = 0.0
+        cur[e.sq] = HOME_Q; cur[e.sf] = FINGER_OPEN; cur[self.robot_v] = 0.0
         final_pose, results = {t: layout[t][e.sp].copy() for t in order}, []
         for i, t in enumerate(order):
             self.stage, self.phase = i, "script"
@@ -199,12 +248,12 @@ class Demo:
             S[self.robot_q] = cur[self.robot_q]; S[self.robot_v] = cur[self.robot_v]
             e.set_states([0], S[None], [self.tasks.index(t)])
             self.snap()
-            # scripted approach: gripper open, straight down 12 cm above the part, keeping the current yaw
+            # scripted approach: gripper open, straight down APPROACH above the part, keeping the current yaw
             p_part = e.state[0, e.sp[:3]]
             _, R = self.tcp()
             yaw = math.atan2(R[1, 0], R[0, 0])
             down = quat_mul(axis_angle_quat([0, 0, 1], yaw), np.array([0.0, 1.0, 0.0, 0.0]))
-            q_goal, _ = self.ik(p_part + np.array([0.0, 0.0, 0.12]), down)
+            q_goal, _ = self.ik(p_part + np.array([0.0, 0.0, APPROACH]), down)
             self.move_to(q_goal, steps=int(1.6 * FPS), grip=1.0, hold=3)
             # policy
             self.phase = "policy"
@@ -221,11 +270,11 @@ class Demo:
             results.append(dict(task=t, success=ok, seconds=round(dur, 2)))
             print(f"part {i + 1}/{len(order)} {t}: {'assembled' if ok else 'not assembled'} after {dur:.1f} s", flush=True)
             final_pose[t] = e.state[0, e.sp].copy()
-            # release: open, then lift 8 cm keeping the orientation
+            # release: open, then lift LIFT keeping the orientation
             self.phase = "script"
             self.move_to(e.state[0, e.sq].copy(), steps=6, grip=1.0)
             p, R = self.tcp()
-            q_up, _ = self.ik(p + np.array([0.0, 0.0, 0.08]), mat_to_quat(R[None])[0])
+            q_up, _ = self.ik(p + np.array([0.0, 0.0, LIFT]), mat_to_quat(R[None])[0])
             self.move_to(q_up, steps=int(1.0 * FPS), grip=1.0, hold=2)
             final_pose[t] = e.state[0, e.sp].copy()
             cur = e.state[0].copy()
@@ -270,7 +319,7 @@ def render(demo, layout, order, results, final_pose, out, width, height, label, 
     tasks = demo.tasks
     vm = mujoco.MjModel.from_xml_string(build_demo_xml(tasks)); vd = mujoco.MjData(vm)
     jid = lambda n: mujoco.mj_name2id(vm, mujoco.mjtObj.mjOBJ_JOINT, n)
-    vq = [vm.jnt_qposadr[jid(f"joint{i + 1}")] for i in range(7)] + [vm.jnt_qposadr[jid(f"finger_joint{i + 1}")] for i in range(2)]
+    vq = [vm.jnt_qposadr[jid(f"joint{i + 1}")] for i in range(ARM_DOF)] + [vm.jnt_qposadr[jid(f"finger_joint{i + 1}")] for i in range(2)]
     e = demo.env
     sq = list(e.sq) + list(e.sf)
     mocap = {t: vm.body_mocapid[mujoco.mj_name2id(vm, mujoco.mjtObj.mjOBJ_BODY, f"part_{t}")] for t in tasks}
@@ -281,10 +330,14 @@ def render(demo, layout, order, results, final_pose, out, width, height, label, 
     # main view from the robot's side (the arm does not hide the board); inset from the opposite side, lower
     # main view from the robot's side, aimed a little right of the board so the board sits left of the inset
     cam = mujoco.MjvCamera(); cam.distance = 0.8; cam.azimuth = 100.0; cam.elevation = -40.0
+    if ROBOT.name != "panda":       # (the Piper's arm, close to the board, would hide it: from the board's far side)
+        cam.distance, cam.azimuth, cam.elevation = 0.85, 200.0, -40.0
     right = np.array([math.sin(math.radians(cam.azimuth)), -math.cos(math.radians(cam.azimuth)), 0.0])
-    cam.lookat[:] = np.array([0.47, 0.0, 0.05]) + 0.09 * right
+    cam.lookat[:] = np.array([BOARD_CENTER_WORLD_X - 0.03, 0.0, 0.05]) + 0.09 * right
     # inset: from the far side of the board, low and far enough that the hand never wraps around the camera
     close = mujoco.MjvCamera(); close.distance = 0.2; close.azimuth = 215.0; close.elevation = -20.0
+    if ROBOT.name != "panda":       # (from the side: the main view is from the far side)
+        close.azimuth = 290.0
     try:
         font = ImageFont.truetype("DejaVuSans.ttf", 22); font_s = ImageFont.truetype("DejaVuSans.ttf", 18)
     except OSError:
@@ -362,6 +415,10 @@ def main():
     ap.add_argument("--pin", default="", help="fixed positions in the order, e.g. '2:N16+3:connector' (task name or "
                                               "family: rod, peg, gear, nut, connector); the rest is random")
     ap.add_argument("--banner-s", type=float, default=3.0, help="seconds of video the result banner stays up")
+    ap.add_argument("--tasks", default="all20", help="the parts on the board (a task set or '+'-separated list)")
+    ap.add_argument("--backend", default="mujoco", choices=BACKENDS, help="simulator (GPU backends: sim/gpu)")
+    ap.add_argument("--backend-kw", default="{}", help="JSON options of the GPU backend")
+    ap.add_argument("--gpus", default="0", help="the GPU of a GPU backend")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
@@ -382,7 +439,7 @@ def main():
     results, final_pose = demo.run(layout, order)
     n = render(demo, layout, order, results, final_pose, a.out, a.width, a.height, label, slow=a.slow, fast=a.fast,
                banner_s=a.banner_s)
-    summary = dict(ckpt=a.ckpt, iteration=it, seed=a.seed, per_part_s=a.per_part_s, mean_actions=not a.stochastic,
+    summary = dict(ckpt=a.ckpt, iteration=it, backend=a.backend, backend_kw=json.loads(a.backend_kw), seed=a.seed, per_part_s=a.per_part_s, mean_actions=not a.stochastic,
                    order=order, results=results, assembled=sum(r["success"] for r in results), frames=n)
     Path(a.out).with_suffix(".json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary), flush=True)

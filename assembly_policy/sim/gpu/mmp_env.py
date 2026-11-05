@@ -14,7 +14,8 @@ that pairs get MuJoCo's (priority) friction, 0.75, but the fingers' (MMPConfig.f
 
 The robots' arrays (q, qd, control) and the bodies' records are shared with torch; the state is converted to and
 from MuJoCo's (part frame pose, free-joint velocities) on the GPU. One control step is `collisions` world steps of
-`substeps` PGS sub-steps; joint-speed violations and the PD torques are taken after each world step.
+`substeps` PGS sub-steps; joint-speed violations and the PD torques are taken after each world step (the torques
+also at the control step's start).
 """
 from __future__ import annotations
 
@@ -32,14 +33,17 @@ from ..env import EnvConfig
 from ..scene import (ARM, ARM_KD, ARM_KP, BOLT_PROXY, ENV, GRIP, PART, THREAD, TORQUE_LIMIT, VELOCITY_LIMIT, PhysicsConfig,
                      build_xml)
 from ..tasks import TASKS
-from .base import NQ, NV, GpuAssemblyEnv, quat_to_mat_t
+from .base import ARM_Q, ARM_V, FINGER_Q, FINGER_V, NQ, NV, PART_P, PART_QUAT, GpuAssemblyEnv, quat_to_mat_t
+from ..robot import ARM_DOF
+from ..robot_spec import ROBOT
 from .hulls import simplify_hull
 
 # friction per body: products give MuJoCo's pair friction, 2.0 with a finger (priority 2), else 0.75
 MU_FINGER = math.sqrt(2.0 / 0.375)
 MU_OTHER = 0.375 * MU_FINGER
-ROBOT_BODIES = ["link0", "link1", "link2", "link3", "link4", "link5", "link6", "link7", "hand", "left_finger",
-                "right_finger"]
+ROBOT_BODIES = ["link0", *[f"link{i}" for i in range(1, ARM_DOF + 1)], "hand", "left_finger", "right_finger"]
+ROBOT_Q = slice(0, ARM_DOF + 2)     # the robot's joints in qpos / qvel: arm, fingers
+PART_V_LIN, PART_V_ANG = slice(ARM_DOF + 2, ARM_DOF + 5), slice(ARM_DOF + 5, ARM_DOF + 8)
 FINGERS = ("left_finger", "right_finger")
 
 
@@ -51,11 +55,19 @@ class MMPConfig:
     pgs: dict = field(default_factory=lambda: dict(contact_hertz=200.0, twist_friction=0.1, linear_slop=0.0002))
     speculative: float | bool = 0.002  # speculative contact distance of convex shapes [m] (True: MMP's default)
     response_every_substep: bool = True
+    # the nuts' mass (0: the scene's, UW Lab's 50 g). The sub-stepped soft contacts let a part sink in with the
+    # acceleration a push gives it, and their points are found once per world step (10 ms). A 50 g nut on its bolt
+    # holds a steady 200 N + 30 N sideways (M8-M16; M4 50 N, as in MuJoCo Warp), but a policy pushing a nut it holds
+    # with 100+ N forced 50 g nuts down past their threads without turning them; 0.5 kg nuts hold 400 N (but swing
+    # the wrist). The nut tasks count only turned nuts (nut_turns.py) and the arm's force is limited
+    # (EnvConfig.force_limit)
+    nut_mass: float = 0.0
     spacing: float = 2.0              # between the environments' worlds on the grid [m]
     # how the SDF geoms of nuts and connectors collide: "mjwarp" (MuJoCo Warp's collision of the CPU models' SDFs,
     # mmp_sdf.py), "mjfit" (convex pieces, convex.py) or "sdfdcd" (MMP's SdfCollider)
     geometry: str = "mjwarp"
     sdfdcd: dict = field(default_factory=dict)   # SdfDcdContacts' keyword arguments (mmp_sdf.py)
+    task_geometry: dict = field(default_factory=dict)   # geometry of single tasks instead, e.g. {"USB": "mjfit"}
     arm_damping: float = 1.0          # MuJoCo's passive joint damping (Menagerie: 1, fingers: PhysicsConfig)
     # the fingers' coupling (MuJoCo's finger joint equality): spring and damper between the two finger joints
     finger_coupling: tuple = (5e4, 100.0)
@@ -76,6 +88,12 @@ class MMPConfig:
     # sustained push, which lets a held part slide into the palm where it aligns (P4, P8); 1.25 is closest overall
     finger_friction: float = 1.25
     finger_force: float | None = None # per finger [N] (default: PhysicsConfig.gripper_force / 2)
+    # new physics for every episode (drawn when an environment's state is written), against what the policy may meet
+    # in another simulator or on the real arm: "finger_friction" [lo, hi] (a finger's pair friction), "part_friction"
+    # [lo, hi] (the part's friction times this), "kp", "kd" [lo, hi] (each arm joint's drive gains times this: a real
+    # drive's gains), "torque_bias" sigma [N m] (a constant torque on each arm joint: a real arm's gravity model's
+    # error), "seed"
+    randomize: dict = field(default_factory=dict)
 
 
 def _import_mmp():
@@ -128,7 +146,7 @@ def panda_urdf():
     """A URDF of the Menagerie Panda with its visual meshes (no collision geometry) in the links' order of MjPanda,
     for drawing it (tds_robots.Scene); written once to the cache directory."""
     from ..scene import PANDA_XML
-    out = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "assemblenist" / "menagerie_panda.urdf"
+    out = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "assemblenist" / f"menagerie_{ROBOT.name}.urdf"
     if out.exists() and out.stat().st_mtime > PANDA_XML.stat().st_mtime:
         return out
     spec = mujoco.MjSpec.from_file(str(PANDA_XML))
@@ -140,7 +158,7 @@ def panda_urdf():
         w, x, y, z = q
         return (math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)), math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))),
                 math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
-    lines = ['<?xml version="1.0"?>', '<robot name="menagerie_panda">']
+    lines = ['<?xml version="1.0"?>', f'<robot name="menagerie_{ROBOT.name}">']
     for name in ROBOT_BODIES:
         body = spec.body(name)
         lines.append(f'  <link name="{name}">')
@@ -194,7 +212,7 @@ class MjPanda:
 
     def __init__(self, m, hull_tol=0.0, finger_tol=0.0, merge=(), pads_only=False):
         # (the path: a URDF with the Menagerie visuals, for viewers; also the key of the links' shapes in a world)
-        self.path, self.name, self.directory = str(panda_urdf()), "panda", ""
+        self.path, self.name, self.directory = str(panda_urdf()), ROBOT.name, ""
         ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in ROBOT_BODIES]
         self.links, self.joints, self.shapes = [], [], {}
         for b, name in zip(ids, ROBOT_BODIES):
@@ -254,7 +272,7 @@ class TaskScene:
     principal axes in the part frame), the fixture (compound, pose) and the board with the other fixtures."""
 
     def __init__(self, name, pcfg, world, register, geometry, obstacles=True, obstacle_tol=0.0, obstacle_bodies=False,
-                 proxy_tol=0.0):
+                 proxy_tol=0.0, nut_mass=0.0):
         mjm = mujoco.MjModel.from_xml_string(build_xml(name, pcfg))
         self.mjm = mjm
         body = lambda n: mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, n)
@@ -263,6 +281,9 @@ class TaskScene:
         # the part: geoms in the principal (inertial) frame
         self.mass = float(mjm.body_mass[part])
         self.inertia = mjm.body_inertia[part].copy()
+        if TASKS[name].family == "nut" and nut_mass > 0:      # (MMPConfig.nut_mass)
+            self.inertia *= nut_mass / self.mass
+            self.mass = nut_mass
         self.ipos, self.iquat = mjm.body_ipos[part].copy(), mjm.body_iquat[part].copy()
         Ri = np.empty(9); mujoco.mju_quat2Mat(Ri, self.iquat); Ri = Ri.reshape(3, 3)
         children = []
@@ -295,6 +316,12 @@ class TaskScene:
         children += [("hull", v, pos, xyzw(q)) for v, pos, q in extra_fix]
         self.fix_shape = register(children)
         # the board and the other fixtures (world geoms but the table plane), in the world frame
+        # the movable tray (a mocap body, PhysicsConfig.movable_tray): a static body of each environment, its geoms in
+        # the body's frame, posed per environment (MMPBackend.set_tray)
+        self.tray_shape = None
+        tray = body("movable_tray")
+        if tray >= 0:
+            self.tray_shape = register([_geom_shape(mjm, g) for g in range(mjm.ngeom) if mjm.geom_bodyid[g] == tray and keep(g)])
         children, self.obstacles = [], []
         for g in range(mjm.ngeom):
             if mjm.geom_bodyid[g] != 0 or not keep(g) or mjm.geom_type[g] == mujoco.mjtGeom.mjGEOM_PLANE:
@@ -344,14 +371,17 @@ class MMPBackend:
         origins[:, 1] = (np.arange(N) // side) * cfg.spacing
         self.origins_np = origins
         extent = side * cfg.spacing
-        world = mmp.World(max_bodies=N * (16 + (19 if cfg.obstacle_bodies else 0)) + 4096, max_pairs_per_body=64, max_mesh_vertices=400000,
+        world = mmp.World(max_bodies=N * (17 + (19 if cfg.obstacle_bodies else 0)) + 4096, max_pairs_per_body=64, max_mesh_vertices=400000,
                           max_mesh_triangles=800000, device=self.dev.index or 0)
         self.world = world
         world.set_gravity([0.0, 0.0, -9.81])
         cells = int(min(64, max(8, 2 ** math.ceil(math.log2(max(1.0, extent / 6.0))))))
         world.set_solver_grid_dimensions([cells, cells, 2])
         world.set_batch_cell_size(max(6.0, extent / cells))
-        world.add_body(0.0, [0, 0, 0], [0, 0, 0, 1], world.register_plane_shape(0, 0, 1, 0), friction=MU_OTHER)
+        # the table plane at the scene's height (z = 0; with the movable tray the real table's, movable_tray.TABLE_BASE_Z)
+        _m = mujoco.MjModel.from_xml_string(build_xml(task_names[int(self.task[0])], pcfg))
+        table_z = float(_m.geom_pos[mujoco.mj_name2id(_m, mujoco.mjtObj.mjOBJ_GEOM, "table")][2])
+        world.add_body(0.0, [0, 0, table_z], [0, 0, 0, 1], world.register_plane_shape(0, 0, 1, 0), friction=MU_OTHER)
         dt = ecfg.control_dt / cfg.collisions
         self.frame_dt = dt
         self.coupling = coupling = robots.Coupling(world, frame_dt=dt, substeps=cfg.substeps, self_collision=False,
@@ -366,21 +396,25 @@ class MMPBackend:
         self.panda = MjPanda(m0, cfg.robot_hull_tol, cfg.finger_hull_tol, cfg.merge_links, cfg.finger_pads_only)
         joints = [j.name for j in self.panda.movable_joints]
         # the finger actuator acts on the tendon (q1 + q2) / 2: half its gains and force on each finger
-        gains = {j: (ARM_KP[i], ARM_KD[i]) for i, j in enumerate(joints[:7])}
-        gains.update({j: (0.5 * pcfg.gripper_kp, 0.5 * pcfg.gripper_kv) for j in joints[7:]})
-        effort = {j: TORQUE_LIMIT[i] for i, j in enumerate(joints[:7])}
-        effort.update({j: cfg.finger_force or 0.5 * pcfg.gripper_force for j in joints[7:]})
-        art = robots.Articulation(self.panda, floating=False, gains={f"^{j}$": g for j, g in gains.items()},
+        n = ARM_DOF
+        kd = np.minimum(ARM_KD, ecfg.arm_kd_max) if ecfg.arm_kd_max > 0 else np.asarray(ARM_KD)
+        gains = {j: (ARM_KP[i], kd[i]) for i, j in enumerate(joints[:n])}
+        gains.update({j: (0.5 * pcfg.gripper_kp, 0.5 * pcfg.gripper_kv) for j in joints[n:]})
+        effort = {j: TORQUE_LIMIT[i] for i, j in enumerate(joints[:n])}
+        effort.update({j: cfg.finger_force or 0.5 * pcfg.gripper_force for j in joints[n:]})
+        base = mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_BODY, "link0")        # (the Piper's: on its pedestal)
+        art = robots.Articulation(self.panda, floating=False, base_position=m0.body_pos[base],
+                                  base_orientation=xyzw(m0.body_quat[base]), gains={f"^{j}$": g for j, g in gains.items()},
                                   effort_limits=effort, joint_ranges="urdf", collision={"links": "all"})
         dof_armature = [m0.dof_armature[m0.jnt_dofadr[mujoco.mj_name2id(m0, mujoco.mjtObj.mjOBJ_JOINT, j)]] for j in joints]
         art.arrays["armature"] = np.array([0.0] + dof_armature, dtype=np.float32)
         art.arrays["gravity_scale"] = 0.0
         nb = art.num_bodies
-        assert nb == 10 and art.joint_names[7:] == ["finger_joint1", "finger_joint2"]
-        art.arrays["damping"] = np.array([0.0] + [cfg.arm_damping] * 7 + [pcfg.finger_damping] * 2, np.float32)
-        art.arrays["coupled"] = np.array([0] * 8 + [9, 8], np.int32)
-        art.arrays["coupling_stiffness"] = np.array([0.0] * 8 + [cfg.finger_coupling[0]] * 2, np.float32)
-        art.arrays["coupling_damping"] = np.array([0.0] * 8 + [cfg.finger_coupling[1]] * 2, np.float32)
+        assert nb == n + 3 and art.joint_names[n:] == ["finger_joint1", "finger_joint2"]
+        art.arrays["damping"] = np.array([0.0] + [cfg.arm_damping] * n + [pcfg.finger_damping] * 2, np.float32)
+        art.arrays["coupled"] = np.array([0] * (n + 1) + [n + 2, n + 1], np.int32)
+        art.arrays["coupling_stiffness"] = np.array([0.0] * (n + 1) + [cfg.finger_coupling[0]] * 2, np.float32)
+        art.arrays["coupling_damping"] = np.array([0.0] * (n + 1) + [cfg.finger_coupling[1]] * 2, np.float32)
         self.art = art
         self.group = coupling.add_robots(art, num_copies=N, origins=origins, worlds=np.arange(N), friction=MU_OTHER,
                                          link_mass=1.0, visual_hulls=False)
@@ -412,8 +446,10 @@ class MMPBackend:
 
         self.scenes = {}
         for k in np.unique(self.task):
-            self.scenes[int(k)] = TaskScene(task_names[int(k)], pcfg, world, register, cfg.geometry, cfg.obstacles,
-                                            cfg.obstacle_hull_tol, cfg.obstacle_bodies, cfg.proxy_hull_tol)
+            name = task_names[int(k)]
+            self.scenes[int(k)] = TaskScene(name, pcfg, world, register, cfg.task_geometry.get(name, cfg.geometry),
+                                            cfg.obstacles, cfg.obstacle_hull_tol, cfg.obstacle_bodies, cfg.proxy_hull_tol,
+                                            cfg.nut_mass)
 
         # the bodies of the environments: part, fixture, board (consecutive per kind)
         sc = [self.scenes[int(k)] for k in self.task]
@@ -444,6 +480,17 @@ class MMPBackend:
             for i, e in enumerate(env):
                 coupling._body_world(first + i, int(e))
                 self.obstacle_bodies[e].append((first + i, obs[i][3]))
+        # the movable tray: one static body per environment, parked until set_tray()
+        self.tray_ids = None
+        if any(s.tray_shape is not None for s in sc):
+            assert all(s.tray_shape is not None for s in sc), "the movable tray in some tasks' scenes only"
+            from ..movable_tray import PARKED
+            tray_first = world.add_bodies(f32(np.zeros(N)), f32(origins + np.array([PARKED.x, PARKED.y, PARKED.base_z])),
+                                          f32(np.tile([0, 0, 0, 1], (N, 1))), np.asarray([s.tray_shape for s in sc], np.int32),
+                                          f32(np.full(N, MU_OTHER)))
+            for e in range(N):
+                coupling._body_world(int(tray_first + e), e)
+            self.tray_body = tray_first + np.arange(N)
         if not cfg.part_recycling:
             for k in self.scenes.values():
                 world.set_shape_contact_recycling(k.part_shape, False)
@@ -470,24 +517,33 @@ class MMPBackend:
         wpdev = wp.get_device(str(self.dev))
         view = lambda ptr, shape: wp.to_torch(wp.array(ptr=ptr, dtype=wp.float32, shape=shape, device=wpdev, copy=False))
         g = self.group
-        self.q, self.qd = view(g.pointer("q"), (N, 9)), view(g.pointer("qd"), (N, 9))
-        self.control = view(g.pointer("control"), (N, 9, 4))
+        self.q, self.qd = view(g.pointer("q"), (N, ARM_DOF + 2)), view(g.pointer("qd"), (N, ARM_DOF + 2))
+        self.control = view(g.pointer("control"), (N, ARM_DOF + 2, 4))
         layout = mmp.struct_layout["MMP_RigidBodyData"]
         assert layout["size"] == 80 and layout["pos"] == 0 and layout["quat"] == 16
         self.bodies = view(world.bodies_ptr, (world.num_bodies, 20))
         self.stream = torch.cuda.ExternalStream(world.stream_ptr, device=self.dev)
         t = lambda x, dt=torch.float32: torch.as_tensor(np.asarray(x), dtype=dt, device=self.dev)
         self.part_ids = t(self.part_body, torch.long)
+        if getattr(self, "tray_body", None) is not None:
+            self.tray_ids = t(self.tray_body, torch.long)
         self.origins = t(origins)
         self.ipos = t([s.ipos for s in sc])
         self.iquat = t([s.iquat for s in sc])
-        self.kp, self.kd, self.tlim = t(ARM_KP), t(ARM_KD), t(TORQUE_LIMIT)
+        self.kp, self.kd, self.tlim = t(ARM_KP), t(kd), t(TORQUE_LIMIT)
         self.vlim = t(np.asarray(VELOCITY_LIMIT) * ecfg.velocity_limit_scale)
         # finger friction (MMP_RigidBodyData.m_frictionCoeff, float 19 of the record)
         links = g.link_bodies()
         fingers = t(links[:, [art.link_names.index(f) for f in FINGERS]].reshape(-1), torch.long)
         with torch.cuda.stream(self.stream):
             self.bodies[fingers, 19] = cfg.finger_friction / MU_OTHER
+            if cfg.randomize:
+                self.finger_ids = fingers.view(N, 2)
+                self.part_mu0 = self.bodies[self.part_ids, 19].clone()
+                self.gains0 = self.control[:, :ARM_DOF, 1:3].clone()
+                self.kp, self.kd = self.gains0[:, :, 0].clone(), self.gains0[:, :, 1].clone()
+                self.bias = torch.zeros(N, ARM_DOF, device=self.dev)
+                self.gen = torch.Generator(device=self.dev).manual_seed(int(cfg.randomize.get("seed", 0)))
         self.qpos = torch.zeros(N, NQ, device=self.dev)
         self.qvel = torch.zeros(N, NV, device=self.dev)
         # SDF contacts (MuJoCo Warp's) of the environments whose tasks collide SDFs, and the part-fixture contacts of
@@ -518,8 +574,8 @@ class MMPBackend:
 
     def _read(self):
         """Robot and part state into qpos / qvel (MuJoCo layout), in the world's stream."""
-        self.qpos[:, :9] = self.q
-        self.qvel[:, :9] = self.qd
+        self.qpos[:, ROBOT_Q] = self.q
+        self.qvel[:, ROBOT_Q] = self.qd
         rec = self.bodies[self.part_ids]
         qb = torch.cat([rec[:, 7:8], rec[:, 4:7]], 1)                  # xyzw -> wxyz
         qf = qmul(qb, qconj(self.iquat))
@@ -527,32 +583,67 @@ class MMPBackend:
         R = quat_to_mat_t(qf)
         r = (R @ self.ipos[:, :, None])[:, :, 0]
         w = rec[:, 12:15]
-        self.qpos[:, 9:12] = rec[:, 0:3] - self.origins - r
-        self.qpos[:, 12:16] = qf
-        self.qvel[:, 9:12] = rec[:, 8:11] - torch.cross(w, r, dim=1)
-        self.qvel[:, 12:15] = (R.transpose(1, 2) @ w[:, :, None])[:, :, 0]
+        self.qpos[:, PART_P] = rec[:, 0:3] - self.origins - r
+        self.qpos[:, PART_QUAT] = qf
+        self.qvel[:, PART_V_LIN] = rec[:, 8:11] - torch.cross(w, r, dim=1)
+        self.qvel[:, PART_V_ANG] = (R.transpose(1, 2) @ w[:, :, None])[:, :, 0]
+
+    def set_tray(self, env_ids, tray):
+        """The movable tray's poses of some environments (torch: ids (n,), tray (n, 4) [x, y, yaw, base_z])."""
+        if self.tray_ids is None:
+            return
+        self.stream.wait_stream(torch.cuda.current_stream(self.dev))
+        with torch.cuda.stream(self.stream):
+            h = tray[:, 2] / 2
+            rec = self.bodies[self.tray_ids[env_ids]]
+            rec[:, 0:3] = self.origins[env_ids] + torch.stack([tray[:, 0], tray[:, 1], tray[:, 3]], 1)
+            rec[:, 4:8] = torch.stack([torch.zeros_like(h), torch.zeros_like(h), torch.sin(h), torch.cos(h)], 1)
+            rec[:, 8:15] = 0.0
+            self.bodies[self.tray_ids[env_ids]] = rec
+        torch.cuda.current_stream(self.dev).wait_stream(self.stream)
 
     def write(self, env_ids, qpos, qvel):
         self.stream.wait_stream(torch.cuda.current_stream(self.dev))
         with torch.cuda.stream(self.stream):
-            self.q[env_ids] = qpos[:, :9]
-            self.qd[env_ids] = qvel[:, :9]
-            self.control[env_ids, :, 0] = qpos[:, :9]
-            qf = qpos[:, 12:16] / qpos[:, 12:16].norm(dim=1, keepdim=True)
+            self.q[env_ids] = qpos[:, ROBOT_Q]
+            self.qd[env_ids] = qvel[:, ROBOT_Q]
+            self.control[env_ids, :, 0] = qpos[:, ROBOT_Q]
+            qf = qpos[:, PART_QUAT] / qpos[:, PART_QUAT].norm(dim=1, keepdim=True)
             R = quat_to_mat_t(qf)
             r = (R @ self.ipos[env_ids][:, :, None])[:, :, 0]
-            w = (R @ qvel[:, 12:15, None])[:, :, 0]
+            w = (R @ qvel[:, PART_V_ANG, None])[:, :, 0]
             qb = qmul(qf, self.iquat[env_ids])
             rec = self.bodies[self.part_ids[env_ids]]
-            rec[:, 0:3] = qpos[:, 9:12] + self.origins[env_ids] + r
+            rec[:, 0:3] = qpos[:, PART_P] + self.origins[env_ids] + r
             rec[:, 4:8] = torch.cat([qb[:, 1:4], qb[:, 0:1]], 1)
-            rec[:, 8:11] = qvel[:, 9:12] + torch.cross(w, r, dim=1)
+            rec[:, 8:11] = qvel[:, PART_V_LIN] + torch.cross(w, r, dim=1)
             rec[:, 12:15] = w
             self.bodies[self.part_ids[env_ids]] = rec
+            if self.cfg.randomize:
+                self._randomize(env_ids)
         self.world.sync_articulations()
         with torch.cuda.stream(self.stream):
             self._read()
         torch.cuda.current_stream(self.dev).wait_stream(self.stream)
+
+    def _randomize(self, env_ids):
+        """New physics for these environments (MMPConfig.randomize), in the world's stream."""
+        r, k, n = self.cfg.randomize, len(env_ids), ARM_DOF
+        u = lambda lo_hi, *shape: lo_hi[0] + (lo_hi[1] - lo_hi[0]) * torch.rand(k, *shape, generator=self.gen,
+                                                                                 device=self.dev)
+        if "finger_friction" in r:
+            self.bodies[self.finger_ids[env_ids].reshape(-1), 19] = (u(r["finger_friction"], 1) / MU_OTHER).expand(k, 2).reshape(-1)
+        if "part_friction" in r:
+            self.bodies[self.part_ids[env_ids], 19] = self.part_mu0[env_ids] * u(r["part_friction"])
+        if "kp" in r:
+            self.kp[env_ids] = self.gains0[env_ids, :, 0] * u(r["kp"], n)
+            self.control[env_ids, :n, 1] = self.kp[env_ids]
+        if "kd" in r:
+            self.kd[env_ids] = self.gains0[env_ids, :, 1] * u(r["kd"], n)
+            self.control[env_ids, :n, 2] = self.kd[env_ids]
+        if "torque_bias" in r:
+            self.bias[env_ids] = float(r["torque_bias"]) * torch.randn(k, n, generator=self.gen, device=self.dev)
+            self.control[env_ids, :n, 3] = self.bias[env_ids]
 
     def _world_step(self, dt):
         """world.step(dt), or with SDF contacts its stages, the SDF contacts appended to MMP's own."""
@@ -581,19 +672,24 @@ class MMPBackend:
 
     def simulate(self, ctrl):
         self.stream.wait_stream(torch.cuda.current_stream(self.dev))
+        n, steps = ARM_DOF, self.cfg.collisions
+        # the PD torque, its mean over the control step by the trapezoid rule from the step's start and each world
+        # step's end (a new target's large first torque counts)
+        bias = self.bias if self.cfg.randomize else 0.0
+        pd = lambda: torch.minimum(torch.maximum(self.kp * (ctrl[:, :n] - self.q[:, :n]) - self.kd * self.qd[:, :n] + bias,
+                                                 -self.tlim), self.tlim)
         with torch.cuda.stream(self.stream):
-            self.control[:, :7, 0] = ctrl[:, :7]
-            self.control[:, 7:9, 0] = ctrl[:, 7:8]
+            self.control[:, :n, 0] = ctrl[:, :n]
+            self.control[:, n:n + 2, 0] = ctrl[:, n:n + 1]
             viol = torch.zeros(self.N, dtype=torch.bool, device=self.dev)
-            tau = torch.zeros(self.N, 7, device=self.dev)
-        for _ in range(self.cfg.collisions):
+            tau = 0.5 * pd()
+        for k in range(steps):
             self._world_step(self.frame_dt)
             with torch.cuda.stream(self.stream):
-                qd = self.qd[:, :7]
-                viol |= (qd.abs() > self.vlim).any(1)
-                tau += torch.minimum(torch.maximum(self.kp * (ctrl[:, :7] - self.q[:, :7]) - self.kd * qd, -self.tlim), self.tlim)
+                viol |= (self.qd[:, :n].abs() > self.vlim).any(1)
+                tau += pd() * (0.5 if k == steps - 1 else 1.0)
         with torch.cuda.stream(self.stream):
-            tau /= self.cfg.collisions
+            tau /= steps
             self._read()
         torch.cuda.current_stream(self.dev).wait_stream(self.stream)
         return viol, tau
@@ -602,7 +698,8 @@ class MMPBackend:
 def make_mmp_env(task_names, task_of_env, ecfg: EnvConfig, pcfg: PhysicsConfig | None = None, device="cuda:0",
                  cfg: MMPConfig | None = None, **kw):
     pcfg = pcfg or PhysicsConfig(fine_families=ecfg.fine_families, fine_sdf_initpoints=ecfg.fine_sdf_initpoints,
-                                 fine_sdf_iterations=ecfg.fine_sdf_iterations)
+                                 fine_sdf_iterations=ecfg.fine_sdf_iterations, kit_tray=ecfg.kit_tray,
+                                 movable_tray=ecfg.movable_tray)
     cfg = cfg or MMPConfig(**kw)
     with torch.cuda.device(torch.device(device)):
         backend = MMPBackend(task_names, task_of_env, ecfg, pcfg, device, cfg)

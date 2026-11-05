@@ -21,14 +21,16 @@ import numpy as np
 from .tasks import (BOARD_CENTER_WORLD_X, BOARD_FIXTURES, BOARD_HALF, BOARD_TOP_WORLD_Z, MESH_DIR, ROOT, TASKS,
                     Task, load_obj, scene_pose)
 
-PANDA_XML = ROOT / "assets/franka/panda.xml"     # MuJoCo Menagerie franka_emika_panda
+from .layout import BASE_POS, BASE_ROT
+from .robot_spec import ROBOT
 
-# libfranka joint impedance example gains (paper: "manufacturer's libfranka stiffness and damping").
-ARM_KP = (600.0, 600.0, 600.0, 600.0, 250.0, 150.0, 50.0)
-ARM_KD = (50.0, 50.0, 50.0, 50.0, 30.0, 25.0, 15.0)
-TORQUE_LIMIT = (87.0, 87.0, 87.0, 87.0, 12.0, 12.0, 12.0)
-VELOCITY_LIMIT = (2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61)
-TCP_OFFSET = 0.1034  # hand frame -> fingertip centre
+PANDA_XML = ROBOT.xml       # the robot's MJCF (MuJoCo Menagerie franka_emika_panda, or the Piper's; robot_spec.py)
+
+# the robot's joint impedance (Panda: libfranka's example gains, the paper's "manufacturer's libfranka stiffness and
+# damping") and limits
+ARM_KP, ARM_KD = ROBOT.kp, ROBOT.kd
+TORQUE_LIMIT, VELOCITY_LIMIT = ROBOT.torque_limit, ROBOT.velocity_limit
+TCP_OFFSET = ROBOT.tcp_offset  # hand frame -> fingertip centre
 
 ENV, PART, GRIP, ARM = 1, 2, 4, 8
 THREAD, BOLT_PROXY = 16, 32   # nut<->bolt thread SDF pair; bolt proxy collides with the robot only
@@ -52,15 +54,16 @@ class PhysicsConfig:
     finger_friction: str = "2.0 0.005 0.0001"
     env_friction: str = "0.75 0.005 0.0001"
     part_mass: float = 0.05         # UW Lab USD MassAPI value for the NIST parts
+    nut_mass: float = 0.0           # the nuts' (0: UW Lab's 50 g); MMP's are heavier (MMPConfig.nut_mass)
     # Factory-style gripper: 7500 N/m, 173 N s/m, 40 N per finger. The actuator acts on the
     # finger-split tendon L=(q1+q2)/2, so tendon values are twice the per-finger values.
-    gripper_kp: float = 15000.0
-    gripper_kv: float = 346.0
-    gripper_force: float = 70.0     # 35 N per finger (Franka Hand continuous force rating 70 N)
+    gripper_kp: float = ROBOT.gripper_kp
+    gripper_kv: float = ROBOT.gripper_kv
+    gripper_force: float = ROBOT.gripper_force     # Panda: 35 N per finger (Franka Hand continuous rating 70 N)
     # Implicit finger-joint damping caps finger speed near gripper_force/2/finger_damping
     # (~0.13 m/s; real Franka Hand <= 0.1 m/s). Without it the force-saturated servo snaps
     # the 15 g fingers at > 2 m/s and launches parts.
-    finger_damping: float = 300.0
+    finger_damping: float = ROBOT.finger_damping
     bore_segments: int = 32
     rod_segments: int = 24
     sdf_initpoints: int = 40      # MuJoCo SDF collision (nut/bolt threads); M4 uses 80
@@ -74,6 +77,12 @@ class PhysicsConfig:
     fine_solimp: str = "0.95 0.99 0.0001 0.5 2"
     fine_sdf_initpoints: int = 0      # 0 = same as the coarse rule (40, M4 80)
     fine_sdf_iterations: int = 10
+    kit_tray: bool = False            # the kitting trays beside the board (kit_tray.py): static boxes and pins
+    # the movable tray (movable_tray.py): a mocap body "movable_tray" (its frame the centre of the tray's underside; its pose set
+    # per episode, parked out of reach until then), and the board then carries only the fixtures of the real board
+    # (movable_tray.REAL_BOARD_FIXTURES) besides the task's own, so that the tray may also stand on the board
+    movable_tray: bool = False
+    arm_kd_max: float = 0.0           # the arm drives' damping capped at this (EnvConfig.arm_kd_max: the real Piper's MIT kd)
 
 
 def task_physics(task_name: str, cfg: "PhysicsConfig") -> "PhysicsConfig":
@@ -217,7 +226,7 @@ def part_geoms(task: Task, cfg: PhysicsConfig):
 
 # ---------------------------------------------------------------- robot
 def _panda_meshdir():
-    return PANDA_XML.parent / "assets"
+    return ROBOT.meshdir
 
 
 def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = False) -> str:
@@ -226,6 +235,7 @@ def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = F
     root = ET.parse(PANDA_XML).getroot()
     root.set("model", f"assemblenist_{task_name}")
     root.find("compiler").set("meshdir", str(_panda_meshdir()))
+    root.find("compiler").set("texturedir", str(_panda_meshdir()))     # (the Piper's visuals are textured)
     opt = root.find("option")
     opt.attrib.clear()
     opt.attrib.update(timestep=str(cfg.timestep), integrator=cfg.integrator, cone=cfg.cone,
@@ -288,6 +298,11 @@ def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = F
         for m in list(asset.findall("mesh")):
             if not m.get("name", "").endswith(("_c", "_c0", "_c1", "_c2")) and m.get("file") != "finger_0.obj":
                 asset.remove(m)
+        for t in list(asset.findall("texture")):          # (the Piper's: the visuals are gone)
+            asset.remove(t)
+        for m in list(asset.findall("material")):
+            if m.get("texture"):
+                asset.remove(m)
     # collision classes -> bitmasks
     defaults = root.find("default")
     for d in defaults.iter("default"):
@@ -314,11 +329,12 @@ def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = F
     # arm actuators: libfranka impedance as implicit PD position servos, torque-limited
     acts = root.find("actuator")
     for i, a in enumerate(list(acts)):
-        if i < 7:
-            a.set("gainprm", f"{ARM_KP[i]}"); a.set("biasprm", f"0 {-ARM_KP[i]} {-ARM_KD[i]}")
+        if i < ROBOT.n_arm:
+            kd = min(ARM_KD[i], cfg.arm_kd_max) if cfg.arm_kd_max > 0 else ARM_KD[i]
+            a.set("gainprm", f"{ARM_KP[i]}"); a.set("biasprm", f"0 {-ARM_KP[i]} {-kd}")
             a.set("forcerange", f"{-TORQUE_LIMIT[i]} {TORQUE_LIMIT[i]}")
         else:  # finger tendon: ctrl is target opening per finger in metres
-            a.set("ctrlrange", "-0.01 0.04"); a.set("gainprm", f"{cfg.gripper_kp}")
+            a.set("ctrlrange", f"-0.01 {ROBOT.finger_open}"); a.set("gainprm", f"{cfg.gripper_kp}")
             a.set("biasprm", f"0 {-cfg.gripper_kp} {-cfg.gripper_kv}")
             a.set("forcerange", f"{-cfg.gripper_force} {cfg.gripper_force}")
     for j in root.iter("joint"):
@@ -329,8 +345,23 @@ def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = F
     hand = root.find(".//body[@name='hand']")
     _add(hand, "site", name="tcp", pos=[0, 0, TCP_OFFSET], size=[0.002], group="4")
     world = root.find("worldbody")
+    # the ground: the table plane at z = 0, the board resting on it; with the movable tray the real table's height, the board's 20 mm
+    # feet under it (movable_tray.TABLE_BASE_Z: a tray beside the board stands there), the board and pedestal boxes down to it
+    ground = 0.0
+    if cfg.movable_tray:
+        from .movable_tray import TABLE_BASE_Z
+        ground = TABLE_BASE_Z
+    if BASE_POS[2] > 0:               # the robot on a pedestal: a static box of its base's footprint under it
+        from .robot import mat_to_quat
+        link0 = world.find("body[@name='link0']")
+        link0.set("pos", " ".join(f"{v:.9g}" for v in BASE_POS))   # where the layout (layout.py) puts the base
+        link0.set("quat", " ".join(f"{v:.9g}" for v in mat_to_quat(BASE_ROT[None])[0]))
+        foot = BASE_POS + BASE_ROT @ [-0.0095, 0.0, 0.0]
+        _add(world, "geom", name="pedestal", type="box", size=[0.049, 0.04, (BASE_POS[2] - ground) / 2],
+             pos=[foot[0], foot[1], (BASE_POS[2] + ground) / 2], contype=ENV, conaffinity=PART | GRIP | ARM,
+             friction=cfg.env_friction, rgba=[0.45, 0.45, 0.48, 1])
     # table plane and board plate
-    _add(world, "geom", name="table", type="plane", size=[1.5, 1.5, 0.1], pos=[0, 0, 0], contype=ENV,
+    _add(world, "geom", name="table", type="plane", size=[1.5, 1.5, 0.1], pos=[0, 0, ground], contype=ENV,
          conaffinity=PART | GRIP | ARM, friction=cfg.env_friction, rgba=[0.3, 0.32, 0.36, 1])
     if visual:
         _add(world, "light", name="key", pos=[0.9, -0.6, 1.6], dir=[-0.35, 0.3, -1], diffuse=[0.45, 0.45, 0.45],
@@ -339,8 +370,8 @@ def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = F
              specular=[0, 0, 0], castshadow="false", directional="true")
         _add(world, "light", name="fill2", pos=[1.2, 0.3, 0.8], dir=[-1, -0.2, -0.6], diffuse=[0.12, 0.12, 0.12],
              specular=[0, 0, 0], castshadow="false", directional="true")
-    _add(world, "geom", name="board", type="box", size=[BOARD_HALF, BOARD_HALF, BOARD_TOP_WORLD_Z / 2],
-         pos=[BOARD_CENTER_WORLD_X, 0, BOARD_TOP_WORLD_Z / 2], contype=ENV, conaffinity=PART | GRIP | ARM,
+    _add(world, "geom", name="board", type="box", size=[BOARD_HALF, BOARD_HALF, (BOARD_TOP_WORLD_Z - ground) / 2],
+         pos=[BOARD_CENTER_WORLD_X, 0, (BOARD_TOP_WORLD_Z + ground) / 2], contype=ENV, conaffinity=PART | GRIP | ARM,
          friction=cfg.env_friction, rgba=[0.78, 0.79, 0.81, 1])
     # active fixture (exact collision model)
     fpos, fquat = scene_pose(task.fixture_scene)
@@ -349,10 +380,28 @@ def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = F
         _add_geom(fix, asset, f"fix{k}", g, dict(contype=ENV, conaffinity=PART | GRIP | ARM,
                   friction=cfg.env_friction, solref=cfg.solref, solimp=cfg.solimp, rgba=[0.15, 0.35, 0.85, 1]))
     _add(fix, "site", name="fixture_frame", size=[0.002], group="4")
-    # all other board fixtures: static convex-hull obstacles (their parts are absent)
+    if cfg.kit_tray:                  # the kitting trays: static boxes (the pockets' walls) and cylinders (the pins)
+        from .kit_tray import TRAYS, tray_geoms
+        for tray in TRAYS:
+            for k, g in enumerate(tray_geoms(tray)):
+                _add_geom(world, asset, f"tray_{tray.name}{k}", g, dict(contype=ENV, conaffinity=PART | GRIP | ARM,
+                          friction=cfg.env_friction, rgba=[0.2, 0.22, 0.25, 1]))
+    if cfg.movable_tray:
+        assert not cfg.kit_tray, "the movable tray replaces the fixed kitting trays"
+        from .movable_tray import PARKED, TrayPose, tray_geoms
+        tray = _add(world, "body", name="movable_tray", mocap="true", pos=[PARKED.x, PARKED.y, PARKED.base_z],
+                    quat=PARKED.quat.tolist())
+        for k, g in enumerate(tray_geoms(TrayPose(0.0, 0.0, 0.0, 0.0))):     # (in the body's frame: its underside at z = 0)
+            _add_geom(tray, asset, f"movable_tray{k}", g, dict(contype=ENV, conaffinity=PART | GRIP | ARM,
+                      friction=cfg.env_friction, rgba=[0.2, 0.22, 0.25, 1]))
+    # all other board fixtures: static convex-hull obstacles (their parts are absent); with the movable tray only the real board's
     for prim, stem in sorted(BOARD_FIXTURES.items()):
         if prim == task.fixture_scene:
             continue
+        if cfg.movable_tray:
+            from .movable_tray import REAL_BOARD_FIXTURES
+            if prim not in REAL_BOARD_FIXTURES:
+                continue
         mname = f"hull_{stem}"
         if asset.find(f"mesh[@name='{mname}']") is None:
             _add(asset, "mesh", name=mname, vertex=hull_vertices(stem).ravel())
@@ -370,11 +419,11 @@ def build_xml(task_name: str, cfg: PhysicsConfig | None = None, visual: bool = F
                   rgba=[1.0, 0.5, 0.05, 1]))
     _add(part, "site", name="part_frame", size=[0.002], group="4")
     if visual:   # draw the original asset meshes; the collision proxies (convex hulls, SDF hosts) go to hidden group 3
-        _visual_meshes(root, task)
+        _visual_meshes(root, task, cfg)
     return ET.tostring(root, encoding="unicode")
 
 
-def _visual_meshes(root, task):
+def _visual_meshes(root, task, cfg=None):
     from .tasks import load_obj
     asset, world = root.find("asset"), root.find("worldbody")
     for g in world.iter("geom"):
@@ -391,8 +440,12 @@ def _visual_meshes(root, task):
     off = dict(contype="0", conaffinity="0", group="2", density="0")
     _add(root.find(".//body[@name='fixture']"), "geom", type="mesh", mesh=mesh(task.fixture_asset), rgba=[0.15, 0.35, 0.85, 1], **off)
     _add(root.find(".//body[@name='part']"), "geom", type="mesh", mesh=mesh(task.part_asset), rgba=[1.0, 0.5, 0.05, 1], **off)
+    present = None
+    if cfg is not None and cfg.movable_tray:      # (the board as the real one: only the fixtures that are obstacles are drawn)
+        from .movable_tray import REAL_BOARD_FIXTURES
+        present = set(REAL_BOARD_FIXTURES)
     for prim, stem in sorted(BOARD_FIXTURES.items()):
-        if prim != task.fixture_scene:
+        if prim != task.fixture_scene and (present is None or prim in present):
             pos, quat = scene_pose(prim)
             _add(world, "geom", name=f"vis_obst_{prim}", type="mesh", mesh=mesh(stem), pos=pos, quat=quat,
                  rgba=[0.5, 0.52, 0.56, 1], **off)
@@ -428,8 +481,10 @@ def proxy_pieces(stem):
 
 
 def part_mass(task, cfg):
-    """USD MassAPI value of the part when present (D-sub 40 g, others 50 g)."""
+    """USD MassAPI value of the part when present (D-sub 40 g, others 50 g); a nut's cfg.nut_mass."""
     from .tasks import manifest
+    if task.family == "nut" and cfg.nut_mass > 0:
+        return cfg.nut_mass
     m = manifest()["assets"].get(task.part_asset, {}).get("mass")
     return float(m) if m else cfg.part_mass
 

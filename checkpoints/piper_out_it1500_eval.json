@@ -1,0 +1,338 @@
+{
+ "overall": {
+  "mean": 0.9875,
+  "std": 0.009775369621639341,
+  "per_seed": [
+   0.9744318181818182,
+   0.9971590909090909,
+   1.0,
+   0.9801136363636364,
+   0.9857954545454546
+  ],
+  "wilson95": [
+   0.9811456302114371,
+   0.9917308457714403
+  ],
+  "n": 1760,
+  "safety": 0.011931818181818182
+ },
+ "per_task": {
+  "R4-out": {
+   "mean": 0.9875,
+   "std": 0.015309310892394862,
+   "per_seed": [
+    0.96875,
+    1.0,
+    1.0,
+    1.0,
+    0.96875
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 0.9545454545454546,
+    "pickup": 0.9722222222222222,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 1.0
+   }
+  },
+  "R8-out": {
+   "mean": 0.99375,
+   "std": 0.012499999999999999,
+   "per_seed": [
+    1.0,
+    1.0,
+    1.0,
+    0.96875,
+    1.0
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 1.0,
+    "pickup": 1.0,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 0.9696969696969697
+   }
+  },
+  "R12-out": {
+   "mean": 0.98125,
+   "std": 0.024999999999999998,
+   "per_seed": [
+    1.0,
+    1.0,
+    1.0,
+    0.9375,
+    0.96875
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 0.8846153846153846,
+    "pickup": 1.0,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 1.0
+   }
+  },
+  "R16-out": {
+   "mean": 0.9875,
+   "std": 0.015309310892394862,
+   "per_seed": [
+    0.96875,
+    1.0,
+    1.0,
+    1.0,
+    0.96875
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 0.9090909090909091,
+    "pickup": 1.0,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 1.0
+   }
+  },
+  "P4-out": {
+   "mean": 0.98125,
+   "std": 0.024999999999999998,
+   "per_seed": [
+    0.9375,
+    1.0,
+    1.0,
+    1.0,
+    0.96875
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 0.9655172413793104,
+    "pickup": 1.0,
+    "inhand": 0.9666666666666667,
+    "partial": 1.0,
+    "near": 0.967741935483871,
+    "tray": null,
+    "board": 1.0
+   }
+  },
+  "P8-out": {
+   "mean": 0.9875,
+   "std": 0.015309310892394862,
+   "per_seed": [
+    0.96875,
+    1.0,
+    1.0,
+    1.0,
+    0.96875
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 1.0,
+    "pickup": 0.9310344827586207,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 1.0
+   }
+  },
+  "P12-out": {
+   "mean": 0.98125,
+   "std": 0.024999999999999998,
+   "per_seed": [
+    0.9375,
+    1.0,
+    1.0,
+    0.96875,
+    1.0
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 0.967741935483871,
+    "pickup": 0.9642857142857143,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 0.9565217391304348
+   }
+  },
+  "P16-out": {
+   "mean": 0.9875,
+   "std": 0.015309310892394862,
+   "per_seed": [
+    0.96875,
+    1.0,
+    1.0,
+    0.96875,
+    1.0
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 1.0,
+    "pickup": 0.9642857142857143,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 0.9696969696969697
+   }
+  },
+  "Gs-out": {
+   "mean": 0.98125,
+   "std": 0.015309310892394862,
+   "per_seed": [
+    0.96875,
+    0.96875,
+    1.0,
+    0.96875,
+    1.0
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 0.9642857142857143,
+    "pickup": 0.9090909090909091,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 1.0
+   }
+  },
+  "Gm-out": {
+   "mean": 1.0,
+   "std": 0.0,
+   "per_seed": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 1.0,
+    "pickup": 1.0,
+    "inhand": 1.0,
+    "partial": 1.0,
+    "near": 1.0,
+    "tray": null,
+    "board": 1.0
+   }
+  },
+  "Gl-out": {
+   "mean": 0.99375,
+   "std": 0.012499999999999999,
+   "per_seed": [
+    1.0,
+    1.0,
+    1.0,
+    0.96875,
+    1.0
+   ],
+   "n": 160,
+   "by_family": {
+    "loose": 0.975,
+    "pickup": 1.0,
+    "inhand": 1.0,
+    "partial": null,
+    "near": 1.0,
+    "tray": null,
+    "board": 1.0
+   }
+  }
+ },
+ "per_family": {
+  "loose": {
+   "mean": 0.9661016949152542,
+   "n": 295
+  },
+  "pickup": {
+   "mean": 0.9780564263322884,
+   "n": 319
+  },
+  "inhand": {
+   "mean": 0.9970845481049563,
+   "n": 343
+  },
+  "partial": {
+   "mean": 1.0,
+   "n": 245
+  },
+  "near": {
+   "mean": 0.9963235294117647,
+   "n": 272
+  },
+  "tray": {
+   "mean": null,
+   "n": 0
+  },
+  "board": {
+   "mean": 0.9895104895104895,
+   "n": 286
+  }
+ },
+ "meta": {
+  "policy": "runs/piper_out/model_001500.pt",
+  "tasks": [
+   "R4-out",
+   "R8-out",
+   "R12-out",
+   "R16-out",
+   "P4-out",
+   "P8-out",
+   "P12-out",
+   "P16-out",
+   "Gs-out",
+   "Gm-out",
+   "Gl-out"
+  ],
+  "bank_dir": "data/banks_piper_out",
+  "deterministic": false,
+  "backend": "mmp",
+  "backend_kw": {
+   "geometry": "sdfdcd"
+  },
+  "families": null,
+  "obs_noise": 0.0,
+  "wall_s": 44.3,
+  "iteration": 1500,
+  "transitions": 786432000,
+  "env": {
+   "control_dt": 0.04,
+   "horizon_s": 15.0,
+   "action_scale": 0.02,
+   "action_scale_joints": [
+    0.05,
+    0.05,
+    0.05,
+    0.07,
+    0.07,
+    0.06
+   ],
+   "success_threshold": 0.001,
+   "velocity_limit_scale": 1.0,
+   "cost_coef": 2e-05,
+   "chunk": 4,
+   "grip_deadband": 0.5,
+   "grip_close": -0.01,
+   "fine_families": "gear+nut",
+   "nut_turns": 0.7,
+   "nut_success_turns": 2.0,
+   "nut_turn_reward": 0.25,
+   "nut_horizon_s": 30.0,
+   "force_limit": 50.0,
+   "force_cost": 0.001,
+   "fine_sdf_initpoints": 20,
+   "fine_sdf_iterations": 5,
+   "kit_tray": true
+  }
+ }
+}

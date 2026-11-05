@@ -6,7 +6,10 @@ Families (as described in OmniReset and the AlphaNIST paper, Fig. 4), equal mix:
   2 inhand     transport / ObjectAnywhereEEGrasped: part held in a grasp; continuum (level r) from upright
                above its fixture (r = 0) to a random pose in the workspace (r = 1).
   3 partial    ObjectPartiallyAssembledEEGrasped: part along its assembly axis at insertion fraction
-               alpha in [0, 1.1] (0 = fully seated) + noisy grasp.
+               alpha in [0, 1.1] (0 = fully seated) + noisy grasp. For nuts, a share (nut_regrasp_frac) are
+               the poses of the re-grasping cycle that threading needs (the last joint turns too little for a
+               whole turn): the nut held with that joint near either end of its range, released (fingers open
+               around it) or approached (gripper open above it), at any depth on the thread.
   4 near       near-mating: part grasped above its fixture; continuum (level r) of offsets from the entry.
 Every stored state is settled (low velocities), has the gripper approach within 60 deg of
 down (except loose, as in OmniReset where the EE pose is independent), and contains no
@@ -20,13 +23,35 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
+from .bayonet import BAYONETS, locked, path_turn
 from .robot import FINGER_OPEN, HOME_Q, Indices, axis_angle_quat, mat_to_quat, quat_mul, quat_to_mat, random_quat, solve_ik
 from .scene import PhysicsConfig, build_xml, ENV, GRIP, PART, ARM
 from .env import STATE_SPEC
-from .tasks import TASKS, scene_pose
+from .tasks import BOARD_CENTER_WORLD_X, TASKS, goal_pose, scene_pose
+from .layout import BASE_POS
+from .robot_spec import ROBOT
 
-FAMILIES = ("loose", "pickup", "inhand", "partial", "near")
-PAD_OFFSET = 0.0015  # main finger-pad inner face sits 1.5 mm inboard of the finger joint origin
+# the workspace boxes below are the Panda's, with the board 0.5 m out; for another robot they move with the board, and
+# their tops come down to where its gripper still points down (the Piper: 5 cm above its base on the pedestal)
+_DX = BOARD_CENTER_WORLD_X - 0.5
+_TOP = 0.40 if ROBOT.name == "panda" else BASE_POS[2] + 0.05   # (the layout's base: layout.py)
+
+# tray: a kitted part waiting in its tray slot (kit_tray.py; scripts/add_tray_banks.py); board: a disassembly task's
+# part assembled on the board (tasks.OUT_TASKS)
+FAMILIES = ("loose", "pickup", "inhand", "partial", "near", "tray", "board")
+
+
+def families_for(task_name, movable_tray=False):
+    """The reset families build_banks.py builds for a task (the fixed trays' tray family: scripts/add_tray_banks.py; with the
+    movable tray, build_banks.py builds the tray family too for the parts it holds)."""
+    base = ("loose", "pickup", "inhand", "partial", "near")
+    if movable_tray:
+        from .movable_tray import TASKS_IN_TRAY
+        if TASKS[task_name].pick:           # a pick-up task: its part waits in the tray, or is held part of the way up (lifted)
+            return ("tray", "inhand")
+        return base + ("tray",) if task_name in TASKS_IN_TRAY else base
+    return base + ("board",) if TASKS[task_name].slot else base
+from .grasps import PAD_OFFSET   # a finger pad's face inboard of its joint's opening (Panda 1.5 mm, Piper 0)
 
 
 def quat_slerp(q0, q1, t):
@@ -49,13 +74,13 @@ def finger_q_for(half_width, clearance=0.0002):
 
 @dataclass
 class ResetConfig:
-    part_xy_lo: tuple = (0.32, -0.20)
-    part_xy_hi: tuple = (0.68, 0.20)
+    part_xy_lo: tuple = (0.32 + _DX, -0.20)
+    part_xy_hi: tuple = (0.68 + _DX, 0.20)
     part_drop_z: tuple = (0.03, 0.20)
-    ee_lo: tuple = (0.30, -0.30, 0.04)
-    ee_hi: tuple = (0.70, 0.30, 0.40)
-    inhand_lo: tuple = (0.32, -0.22, 0.06)
-    inhand_hi: tuple = (0.68, 0.22, 0.30)
+    ee_lo: tuple = (0.30 + _DX, -0.30, 0.04)
+    ee_hi: tuple = (0.70 + _DX, 0.30, _TOP)
+    inhand_lo: tuple = (0.32 + _DX, -0.22, 0.06)
+    inhand_hi: tuple = (0.68 + _DX, 0.22, min(0.30, _TOP))
     max_down_angle: float = math.pi / 3     # gripper approach within 60 deg of world -z
     pickup_noise_pos: float = 0.01
     # pickup position noise is capped at this fraction of the grasp half-width (a fixed 10 mm missed the 4-8 mm
@@ -73,6 +98,12 @@ class ResetConfig:
     # screwing; most partial nut starts need 2-5 turns, which a policy that cannot yet screw never completes)
     nut_close_frac: float = 0.3
     nut_close_min: float = 0.0012
+    # nuts: a share of partial starts in the re-grasping cycle, equally: held with the last joint within
+    # nut_wrist_end of an end of its range, released (fingers open around the nut) and approached (gripper open
+    # nut_approach above it); the rest of the share's depths are uniform over the thread
+    nut_regrasp_frac: float = 0.5
+    nut_wrist_end: float = math.radians(30)
+    nut_approach: tuple = (0.01, 0.03)
     # small random part pose at the drawn assembly progress (alpha <= 1): lateral offset up to this many
     # metres and tilt up to this many radians about a random axis normal to the insertion axis (plus the same
     # yaw range for non-nut parts; a nut's yaw is fixed by the helix). A draw whose part penetrates the fixture
@@ -80,6 +111,7 @@ class ResetConfig:
     partial_pose_lat: float = 0.001
     partial_pose_tilt: float = math.radians(2.0)
     partial_spawn_pen: float = 0.0002
+    board_out_max: float = 0.25            # board starts (disassembly): a part out of its fixture by up to this share
     loose_standoff: float = 0.03            # loose level 0: open gripper this far back from a feasible grasp
     transport_max_cone: float = math.radians(85)  # transport level 1: approach up to near-horizontal
     # a share of transport starts of elongated parts (rods, pegs, connectors) is a part-tilt continuum: the held
@@ -183,8 +215,25 @@ class ResetGenerator:
         self.ix = Indices(self.m)
         self.rng = np.random.default_rng(seed)
         self.fix_pos, self.fix_quat = scene_pose(self.task.fixture_scene)
-        self.goal_pos, self.goal_quat = scene_pose(self.task.part_scene)
+        self.goal_pos, self.goal_quat = goal_pose(self.task)
         self.depth = INSERT_DEPTH.get(self.task.fixture_asset, 0.009)
+        # a disassembly task (into its tray slot): the board's fixture is where its part starts (board()), the slot
+        # (pocket or pin, axis up) is what it goes into
+        self.board_pos, self.board_quat = scene_pose(self.task.part_scene)
+        if self.task.slot:
+            from .kit_tray import PIN_HEIGHT, POCKET_DEPTH, TRAY_OF
+            self.fix_pos, self.fix_quat = self.goal_pos, TRAY_OF[self.task.slot].quat
+            self.depth = PIN_HEIGHT if self.task.family == "gear" else POCKET_DEPTH
+        # the movable tray (movable_tray.py): every state gets a tray pose of its own (self.tray_pose, sampled per attempt; the
+        # successful ones in self.trays as [x, y, yaw, base_z]), written into the mocap body by _set
+        self.tray_pose, self.trays = None, []
+        if self.pcfg.movable_tray:
+            from .movable_tray import PARKED
+            assert not self.task.slot, "disassembly tasks go into the fixed kitting trays"
+            self.tray_mocap = int(self.m.body_mocapid[self.m.body("movable_tray").id])
+            self.tray_pose = PARKED
+        else:
+            assert not self.task.pick, "pick-up tasks need the movable tray (PhysicsConfig.movable_tray)"
         self.pitch = None
         if self.task.family == "connector":
             from .tasks import load_obj
@@ -215,12 +264,15 @@ class ResetGenerator:
     def _set(self, q_arm, finger, part_pos, part_quat, ctrl_finger):
         d = self.d
         mujoco.mj_resetData(self.m, d)
+        if self.tray_pose is not None:          # (mj_resetData parked the movable tray again)
+            d.mocap_pos[self.tray_mocap] = (self.tray_pose.x, self.tray_pose.y, self.tray_pose.base_z)
+            d.mocap_quat[self.tray_mocap] = self.tray_pose.quat
         d.qpos[self.ix.arm_qpos] = q_arm
         d.qpos[self.ix.finger_qpos] = finger
         d.qpos[self.ix.part_qpos:self.ix.part_qpos + 3] = part_pos
         d.qpos[self.ix.part_qpos + 3:self.ix.part_qpos + 7] = part_quat / np.linalg.norm(part_quat)
-        d.ctrl[:7] = q_arm
-        d.ctrl[7] = ctrl_finger
+        d.ctrl[:ROBOT.n_arm] = q_arm
+        d.ctrl[ROBOT.n_arm] = ctrl_finger
         mujoco.mj_forward(self.m, d)
 
     def penetrating_pairs(self, tol=0.0):
@@ -298,7 +350,12 @@ class ResetGenerator:
 
     def _part_in_bounds(self):
         p = self.d.qpos[self.ix.part_qpos:self.ix.part_qpos + 3]
-        return 0.15 < p[0] < 0.85 and abs(p[1]) < 0.4 and p[2] > -0.005
+        floor = -0.025 if self.pcfg.movable_tray else -0.005     # (the movable tray on the real table: its pockets' floors at -0.017)
+        if self.pcfg.movable_tray:          # (its slots reach behind and beside the arm's base: movable_tray.R_MAX of it)
+            from .layout import BASE_POS
+            from .movable_tray import R_MAX
+            return np.hypot(*(p[:2] - BASE_POS[:2])) < R_MAX + 0.08 and p[2] > floor
+        return 0.15 + _DX < p[0] < 0.85 + _DX and abs(p[1]) < 0.4 and p[2] > floor
 
     def _ik(self, pos, quat):
         q, ok = solve_ik(self.m, self.ik_d, self.ix, pos, quat, rng=self.rng, restarts=3)
@@ -323,15 +380,16 @@ class ResetGenerator:
                 return g
         return None
 
-    def _place_with_backoff(self, tp, tq, width, part_pos, part_quat, max_backoff=0.02):
-        """IK to (tp,tq); if only robot-environment penetration, retreat along -approach and retry."""
+    def _place_with_backoff(self, tp, tq, width, part_pos, part_quat, max_backoff=0.02, grip=None, q_init=None):
+        """IK to (tp,tq); if only robot-environment penetration, retreat along -approach and retry. grip: the
+        finger command (default closed); q_init: an IK solution at (tp, tq) already."""
         approach = quat_to_mat(tq)[:, 2]
         back = 0.0
         for _ in range(4):
-            q, ok = self._ik(tp - approach * back, tq)
+            q, ok = (q_init, True) if q_init is not None and back == 0.0 else self._ik(tp - approach * back, tq)
             if not ok:
                 return None
-            self._set(q, width, part_pos, part_quat, self.rcfg.grip_close)
+            self._set(q, width, part_pos, part_quat, self.rcfg.grip_close if grip is None else grip)
             pen_env = 0.0
             pen_part = 0.0
             for c in self.d.contact[:self.d.ncon]:
@@ -371,30 +429,94 @@ class ResetGenerator:
                 continue
             part_pos = self.d.qpos[self.ix.part_qpos:self.ix.part_qpos + 3].copy()
             part_quat = self.d.qpos[self.ix.part_qpos + 3:self.ix.part_qpos + 7].copy()
-            # difficulty level r: the gripper pose interpolates from open at a pre-grasp standoff above a
-            # feasible grasp of the settled part (r = 0) to OmniReset's random EE pose (r = 1)
-            r = self.rng.uniform()
-            g = self._down_grasp(part_pos, part_quat)
-            if g is None:
-                r = 1.0
-            else:
-                gp, gq, _ = self._world_grasp(part_pos, part_quat, g)
-                pre_p = gp - quat_to_mat(gq)[:, 2] * rc.loose_standoff
-            for _ in range(20):
-                ee, eq = self.rng.uniform(rc.ee_lo, rc.ee_hi), self._random_ee_quat()
-                width = self.rng.uniform(0.0, FINGER_OPEN)
-                if r < 1.0:
-                    ee, eq = pre_p + r * (ee - pre_p), quat_slerp(gq, eq, r)
-                    width = FINGER_OPEN + r * (width - FINGER_OPEN)
-                q, ok = self._ik(ee, eq)
-                if not ok:
-                    continue
-                self._set(q, width, part_pos, part_quat, width)
-                if self._robot_contact():
-                    continue
-                if self._settle(200) and self._max_penetration() < rc.penetration_tol and self._part_in_bounds():
-                    self.level = r
-                    return self._state()
+            state = self._gripper_around(part_pos, part_quat)
+            if state is not None:
+                return state
+        return None
+
+    def _gripper_around(self, part_pos, part_quat):
+        """The gripper placed for a part resting at (part_pos, part_quat): the state, or None."""
+        rc = self.rcfg
+        # difficulty level r: the gripper pose interpolates from open at a pre-grasp standoff above a
+        # feasible grasp of the settled part (r = 0) to OmniReset's random EE pose (r = 1)
+        r = self.rng.uniform()
+        g = self._down_grasp(part_pos, part_quat)
+        if g is None:
+            r = 1.0
+        else:
+            gp, gq, _ = self._world_grasp(part_pos, part_quat, g)
+            pre_p = gp - quat_to_mat(gq)[:, 2] * rc.loose_standoff
+        for _ in range(20):
+            ee, eq = self.rng.uniform(rc.ee_lo, rc.ee_hi), self._random_ee_quat()
+            width = self.rng.uniform(0.0, FINGER_OPEN)
+            if r < 1.0:
+                ee, eq = pre_p + r * (ee - pre_p), quat_slerp(gq, eq, r)
+                width = FINGER_OPEN + r * (width - FINGER_OPEN)
+            q, ok = self._ik(ee, eq)
+            if not ok:
+                continue
+            self._set(q, width, part_pos, part_quat, width)
+            if self._robot_contact():
+                continue
+            if self._settle(200) and self._max_penetration() < rc.penetration_tol and self._part_in_bounds():
+                self.level = r
+                return self._state()
+        return None
+
+    def tray(self):
+        """A part waiting in its kitting tray's slot (kit_tray.py; the scene built with PhysicsConfig.kit_tray), as
+        put there by hand: within its pocket's clearance, round pegs and gears at any turn about their axis; the
+        gripper as for a loose part."""
+        from .gears import BORE
+        if self.pcfg.movable_tray:             # (the movable tray, where this attempt put it)
+            from .movable_tray import PIN_R, POCKET_CLEARANCE, TASKS_IN_TRAY, slot_pose as movable_slot
+            kitted = self.task.pick or self.task.name
+            assert kitted in TASKS_IN_TRAY, f"the movable tray has no slot for {kitted}"
+            pos0, quat0 = movable_slot(kitted, self.tray_pose)
+        else:
+            from .kit_tray import POCKET_CLEARANCE, PIN_R, slot_pose
+            assert self.pcfg.kit_tray, "tray starts need the trays in the scene (PhysicsConfig.kit_tray)"
+            pos0, quat0 = slot_pose(self.task.name)
+        gear = self.task.family == "gear"
+        play = (BORE - PIN_R) if gear else POCKET_CLEARANCE
+        axis_pt = pos0 + quat_to_mat(quat0) @ np.asarray(self.task.keypoints[0])
+        for _ in range(50):
+            yaw = self.rng.uniform(-np.pi, np.pi) if gear or self.task.family == "rod" else 0.0
+            turn = axis_angle_quat([0.0, 0.0, 1.0], yaw)
+            quat = quat_mul(turn, quat0)
+            pos = axis_pt + quat_to_mat(turn) @ (pos0 - axis_pt) + np.r_[self.rng.uniform(-play, play, 2) * 0.9,
+                                                                          0.0005]
+            self._set(HOME_Q, FINGER_OPEN, pos, quat, FINGER_OPEN)
+            if self._max_penetration() > 0 or not self._settle(300):
+                continue
+            part_pos = self.d.qpos[self.ix.part_qpos:self.ix.part_qpos + 3].copy()
+            part_quat = self.d.qpos[self.ix.part_qpos + 3:self.ix.part_qpos + 7].copy()
+            if np.linalg.norm(part_pos[:2] - pos[:2]) > 0.002 or abs(part_pos[2] - pos0[2]) > 0.002:
+                continue
+            state = self._gripper_around(part_pos, part_quat)
+            if state is not None:
+                return state
+        return None
+
+    def board(self):
+        """A disassembly task's part assembled on the board (out of its fixture by up to board_out_max of the insertion
+        depth, as a seated part settles), the gripper as for a loose part."""
+        rc = self.rcfg
+        assert self.task.slot, "board starts are for disassembly tasks (tasks.OUT_TASKS)"
+        axis = quat_to_mat(scene_pose(self.task.fixture_scene)[1])[:, 2]
+        depth = INSERT_DEPTH.get(self.task.fixture_asset, 0.009)
+        for _ in range(50):
+            pos = self.board_pos + axis * self.rng.uniform(0.0, rc.board_out_max) * depth
+            self._set(HOME_Q, FINGER_OPEN, pos, self.board_quat, FINGER_OPEN)
+            if self._max_penetration() > rc.penetration_tol or not self._settle(300):
+                continue
+            part_pos = self.d.qpos[self.ix.part_qpos:self.ix.part_qpos + 3].copy()
+            part_quat = self.d.qpos[self.ix.part_qpos + 3:self.ix.part_qpos + 7].copy()
+            if np.linalg.norm(part_pos - pos) > 0.003:
+                continue
+            state = self._gripper_around(part_pos, part_quat)
+            if state is not None:
+                return state
         return None
 
     def pickup(self, loose_state):
@@ -527,8 +649,45 @@ class ResetGenerator:
                 return self._state()
         return None
 
+    def lifted(self):
+        """A pick-up task's part held in the gripper part of the way up from its slot in the movable tray (its 'inhand' family:
+        the easier starts that make successes, and so a learning signal, happen from the first iterations): as in its slot
+        (turned about its axis for a rod or gear), raised by h ~ U(5 mm, 65 mm), held by a down grasp, settled."""
+        from .movable_tray import LIFT_HEIGHT, slot_pose as movable_slot
+        rc = self.rcfg
+        pos0, quat0 = movable_slot(self.task.pick, self.tray_pose)
+        axis_pt = pos0 + quat_to_mat(quat0) @ np.asarray(self.task.keypoints[0])
+        turns = self.task.family in ("gear", "rod")
+        for _ in range(60):
+            # (up to 65 mm: about a quarter start above the 5 cm that succeeds (LIFT_HEIGHT - LIFT_TOLERANCE) and need only hold for
+            # LIFT_HOLD_S; the ladder down from there is how the policy learns to lift, as near-mating for insertion)
+            h = self.rng.uniform(0.005, 0.065)
+            turn = axis_angle_quat([0.0, 0.0, 1.0], self.rng.uniform(-np.pi, np.pi) if turns else 0.0)
+            q0 = quat_mul(turn, quat0)
+            p0 = axis_pt + quat_to_mat(turn) @ (pos0 - axis_pt) + np.array([0.0, 0.0, h])
+            g = self._down_grasp(p0, q0)
+            if g is None:
+                continue
+            tp, tq, half = self._world_grasp(p0, q0, g)
+            q, ok = self._ik(tp, tq)
+            if not ok:
+                continue
+            self._set(q, finger_q_for(half), p0, q0, 0.0)
+            if self._max_penetration(ignore_finger_part=True) > 0 or self._max_penetration() > rc.penetration_tol:
+                continue
+            rel0 = self._part_in_tcp()
+            if not self._settle(150):
+                continue
+            if len(self._contacts()) == 2 and np.linalg.norm(self._part_in_tcp() - rel0) < 0.01 \
+                    and self._valid_contacts() and self._part_in_bounds():
+                self.level = h / LIFT_HEIGHT
+                return self._state()
+        return None
+
     def partial(self):
         rc = self.rcfg
+        if self.task.family == "nut" and self.rng.random() < rc.nut_regrasp_frac:
+            return self.nut_regrasp(int(self.rng.integers(3)))
         R_fix = quat_to_mat(self.fix_quat)
         axis = R_fix[:, 2]
         side = self.task.family in rc.transport_tilt_families and self.rng.random() < rc.side_grasp_frac
@@ -542,6 +701,10 @@ class ResetGenerator:
                 # stay on the helix: raising by h turns a right-hand-threaded nut by +2 pi h / P
                 h = alpha * self.depth
                 part_quat = quat_mul(axis_angle_quat(axis, 2 * np.pi * h / self.pitch), part_quat)
+            elif self.task.name in BAYONETS:
+                # on the bayonet's path: through the studs a quarter turn from locked, then along the ramp (either slot)
+                turn = math.radians(float(path_turn(alpha * self.depth))) + math.pi * int(self.rng.integers(2))
+                part_quat = quat_mul(axis_angle_quat(axis, turn), part_quat)
             if alpha > 1.0:  # slightly disengaged: small lateral / tilt perturbation above the entry
                 part_pos = part_pos + np.r_[self.rng.uniform(-1, 1, 2) * 0.002, 0.0]
                 part_quat = quat_mul(axis_angle_quat(np.r_[self.rng.normal(size=2), 0.0], self.rng.uniform(0, 0.05)), part_quat)
@@ -581,10 +744,69 @@ class ResetGenerator:
                 break
             if placed is None:
                 continue
-            if self._settle(150) and self._valid_contacts() and self._part_in_bounds() \
-                    and self._assembly_distance() >= (min(rc.partial_min_dasm, rc.nut_close_min - 1e-4)
-                                                      if self.task.family == "nut" else rc.partial_min_dasm):
+            if self._settle(150) and self._valid_contacts() and self._part_in_bounds() and self._not_assembled():
                 return self._state()
+        return None
+
+    def _not_assembled(self):
+        """A partial state does not count as assembled already: its keypoints are partial_min_dasm or more from the goal
+        (a nut's close to it on the thread may be nearer), or a bayonet's plug is not locked (it may be on the ramp)."""
+        rc = self.rcfg
+        if self.task.name in BAYONETS:
+            pq = self.d.qpos[self.ix.part_qpos:self.ix.part_qpos + 7]
+            return not locked(self.task.name, pq[:3], pq[3:])
+        return self._assembly_distance() >= (min(rc.partial_min_dasm, rc.nut_close_min - 1e-4)
+                                             if self.task.family == "nut" else rc.partial_min_dasm)
+
+    def nut_regrasp(self, mode):
+        """A nut threaded onto its bolt at a random depth, the gripper in the re-grasping cycle: 0 holding it with
+        the last joint near an end of its range (it must let go and turn back), 1 open around it (as just
+        released), 2 open above it (about to grasp it again)."""
+        rc = self.rcfg
+        axis = quat_to_mat(self.fix_quat)[:, 2]
+        lo, hi = self.ix.jnt_range[-1]
+        for _ in range(60):
+            h = self.rng.uniform(rc.nut_close_min, self.depth)
+            part_pos = self.goal_pos + axis * h
+            # on the helix: raising by h turns a right-hand-threaded nut by +2 pi h / P
+            part_quat = quat_mul(axis_angle_quat(axis, 2 * np.pi * h / self.pitch), self.goal_quat)
+            g = self._down_grasp(part_pos, part_quat, kind="axial_top")
+            if g is None:
+                continue
+            tp, tq, half = self._world_grasp(part_pos, part_quat, g)
+            if mode == 2:
+                tp = tp - quat_to_mat(tq)[:, 2] * self.rng.uniform(*rc.nut_approach)
+            if mode == 0:
+                # the hex nut is the same every 60 degrees about its axis: of the grasp's six turns, the one whose
+                # last joint ends nearest the chosen end of its range (the IK started there)
+                end = hi if self.rng.random() < 0.5 else lo
+                q0 = HOME_Q.copy()
+                q0[-1] = end - math.copysign(0.2, end)
+                best = None
+                for k in range(6):
+                    turn = axis_angle_quat(axis, k * np.pi / 3)
+                    tpk = part_pos + quat_to_mat(turn) @ (tp - part_pos)
+                    tqk = quat_mul(turn, tq)
+                    q, ok = solve_ik(self.m, self.ik_d, self.ix, tpk, tqk, q_init=q0, rng=self.rng, restarts=2)
+                    if ok and (best is None or abs(q[-1] - end) < abs(best[0][-1] - end)):
+                        best = (q, tpk, tqk)
+                if best is None or abs(best[0][-1] - end) > rc.nut_wrist_end:
+                    continue
+                q, tp, tq = best
+            else:
+                q, ok = self._ik(tp, tq)
+                if not ok:
+                    continue
+            width, grip = (finger_q_for(half), rc.grip_close) if mode == 0 else (FINGER_OPEN, FINGER_OPEN)
+            if self._place_with_backoff(tp, tq, width, part_pos, part_quat, grip=grip, q_init=q) is None:
+                continue
+            if not (self._settle(150) and self._valid_contacts() and self._part_in_bounds()
+                    and self._assembly_distance() >= rc.nut_close_min - 1e-4):
+                continue
+            touch = self._contacts()
+            if (mode == 0 and len(touch) != 2) or (mode > 0 and len(touch) > 0):
+                continue
+            return self._state()
         return None
 
     def near(self):
@@ -624,32 +846,59 @@ class ResetGenerator:
         R = self.d.site_xmat[self.ix.tcp_site].reshape(3, 3)
         return R.T @ (self.d.xpos[self.ix.part_body] - tcp)
 
-    def generate(self, family: str, n: int, log_every=0):
-        """n states of one family; self.levels holds each state's difficulty level (near r, else -1)."""
-        out, tries, self.levels = [], 0, []
+    def generate(self, family: str, n: int, log_every=0, give_up=0):
+        """n states of one family; self.levels holds each state's difficulty level (near r, else -1). give_up: none
+        (an empty array) if the first this many attempts all fail (a family the task's geometry rules out: a large
+        gear part-way onto the kitting tray's short pin leaves no grasp clear of the tray)."""
+        out, tries, self.levels, self.trays = [], 0, [], []
         pool = []
+        movable = self.pcfg.movable_tray
+        if movable:
+            from .layout import BASE_POS
+            from .movable_tray import sample_pose
         while len(out) < n:
+            if give_up and tries >= give_up and not out:
+                return np.zeros((0, self.nstate)), tries
             tries += 1
             self.level = -1.0
+            if movable:                         # a new place for the tray each attempt
+                self.tray_pose = sample_pose(self.task.name, self.rng, BASE_POS[:2])
             if family == "loose":
                 s = self.loose()
             elif family == "pickup":
                 if not pool:
-                    pool = [x for x in (self.loose() for _ in range(8)) if x is not None]
+                    pool = []
+                    for _ in range(8):
+                        if movable:
+                            self.tray_pose = sample_pose(self.task.name, self.rng, BASE_POS[:2])
+                        x = self.loose()
+                        if x is not None:
+                            pool.append((x, self.tray_pose))
                     if not pool:
                         continue
-                s = self.pickup(pool.pop())
+                loose_state, self.tray_pose = pool.pop()
+                if movable:                     # (mj_setState keeps the mocap: the loose state's tray, put back)
+                    self.d.mocap_pos[self.tray_mocap] = (self.tray_pose.x, self.tray_pose.y, self.tray_pose.base_z)
+                    self.d.mocap_quat[self.tray_mocap] = self.tray_pose.quat
+                s = self.pickup(loose_state)
                 self.level = -1.0
             elif family == "inhand":
-                s = self.inhand()
+                s = self.lifted() if self.task.pick else self.inhand()
             elif family == "partial":
                 s = self.partial()
             elif family == "near":
                 s = self.near()
+            elif family == "tray":
+                s = self.tray()
+            elif family == "board":
+                s = self.board()
             else:
                 raise ValueError(family)
             if s is not None:
                 out.append(s); self.levels.append(self.level)
+                if movable:
+                    p = self.tray_pose
+                    self.trays.append([p.x, p.y, p.yaw, p.base_z])
                 if log_every and len(out) % log_every == 0:
                     print(f"{self.task.name} {family}: {len(out)}/{n} (attempts {tries})", flush=True)
         return np.stack(out), tries

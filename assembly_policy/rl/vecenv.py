@@ -46,7 +46,7 @@ class LocalVecEnv:
         finished = self.entry[ids].copy()
         if len(ids):
             o = self.env.observe()
-            final_obs = {k: o[k][ids] for k in OBS_KEYS}
+            final_obs = {k: o[k][ids] for k in OBS_KEYS + (("tray",) if "tray" in o else ())}   # (the movable tray's poses)
             self.env.set_states(ids, self.next_state[ids], self.next_task[ids])
             self.entry[ids] = self.next_entry[ids]
             e, s, t = self.provider(len(ids), finished, info["success"][ids])
@@ -62,9 +62,23 @@ class LocalVecEnv:
         self.env.close()
 
 
-def split_tasks(n_envs, n_tasks):
-    """The task of each of n_envs environments: an equal share of every task (the first ones one more)."""
-    return np.arange(n_envs) % n_tasks
+def split_tasks(n_envs, n_tasks, share=None):
+    """The task of each of n_envs environments: an equal share of every task (the first ones one more), or with
+    share ({task index: fraction of the environments}) those tasks' fractions and equal shares of the rest. The
+    tasks are interleaved, so that contiguous blocks of environments (MultiGpuVecEnv's) have about the same mix."""
+    if not share:
+        return np.arange(n_envs) % n_tasks
+    n = np.zeros(n_tasks, np.int64)
+    for k, f in share.items():
+        n[k] = int(round(f * n_envs))
+    rest = [k for k in range(n_tasks) if k not in share]
+    assert n.sum() <= n_envs and (rest or n.sum() == n_envs), "task shares exceed the environments"
+    left = n_envs - n.sum()
+    for i, k in enumerate(rest):
+        n[k] = left // len(rest) + (i < left % len(rest))
+    pos = np.concatenate([(np.arange(c) + 0.5) / c for c in n])
+    task = np.repeat(np.arange(n_tasks), n)
+    return task[np.argsort(pos, kind="stable")]
 
 
 class GpuVecEnv(LocalVecEnv):
@@ -103,7 +117,7 @@ class GpuVecEnv(LocalVecEnv):
         finished = self.entry[ids].copy()
         if len(ids):
             o = self.env.observe_torch()
-            final_obs = {k: o[k][ids] for k in OBS_KEYS}
+            final_obs = {k: o[k][ids] for k in OBS_KEYS + (("tray",) if "tray" in o else ())}   # (the movable tray's poses)
             self.env.set_states(ids, self.next_state[ids], self.next_task[ids])
             self.entry[ids] = self.next_entry[ids]
             e, s, t = self.provider(len(ids), finished, info["success"][ids], tasks=self.task_of_env[ids])
@@ -116,21 +130,32 @@ class GpuVecEnv(LocalVecEnv):
 class MultiGpuVecEnv:
     """GpuVecEnv over several GPUs: the environments in contiguous blocks, one GpuVecEnv per device, stepped at once
     (a thread each; the simulators release the GIL), the resets after, in turn (the provider is not thread-safe).
-    Observations and final observations are gathered on the first device's (the learner's, by default)."""
+    Observations and final observations are gathered on the first device's (the learner's, by default).
+    mix: further simulators, (backend, device, options, share of the environments) each, in blocks of their own after
+    the main backend's (whose environments are split equally over the devices); the tasks are interleaved
+    (split_tasks), so that every block has about the same mix of them. They step after the main backend's blocks, not
+    alongside them: two simulators' CUDA graph captures in one process may not overlap."""
 
     def __init__(self, backend, task_names, task_of_env, ecfg: EnvConfig, provider, t0=None, devices=("cuda:0",),
-                 gather="cuda:0", **backend_kw):
+                 gather="cuda:0", mix=(), **backend_kw):
         import torch
         from concurrent.futures import ThreadPoolExecutor
         task_of_env = np.asarray(task_of_env, dtype=np.int64)
         self.N = len(task_of_env)
-        self.blocks = np.array_split(np.arange(self.N), len(devices))
-        self.parts = [GpuVecEnv(backend, task_names, task_of_env[b], ecfg, provider,
-                                None if t0 is None else np.asarray(t0)[b], device=d, **backend_kw)
-                      for b, d in zip(self.blocks, devices)]
+        n_mix = [int(round(m[3] * self.N)) for m in mix]
+        specs = [(backend, d, backend_kw, b) for b, d in zip(np.array_split(np.arange(self.N - sum(n_mix)), len(devices)), devices)]
+        start = self.N - sum(n_mix)
+        for (be, d, kw, _), n in zip(mix, n_mix):
+            specs.append((be, d, kw, np.arange(start, start + n)))
+            start += n
+        self.blocks = [s[3] for s in specs]
+        self.main = len(devices)
+        self.parts = [GpuVecEnv(be, task_names, task_of_env[b], ecfg, provider,
+                                None if t0 is None else np.asarray(t0)[b], device=d, **kw)
+                      for be, d, kw, b in specs]
         self.horizon = self.parts[0].horizon
         self.gather = torch.device(gather)
-        self.pool = ThreadPoolExecutor(len(devices))
+        self.pool = ThreadPoolExecutor(len(specs))
         self._torch = torch
 
     def _cat(self, dicts):
@@ -141,7 +166,9 @@ class MultiGpuVecEnv:
 
     def step(self, action):
         action = np.asarray(action)
-        sims = list(self.pool.map(lambda pb: pb[0].simulate(action[pb[1]]), zip(self.parts, self.blocks)))
+        pairs = list(zip(self.parts, self.blocks))
+        sims = list(self.pool.map(lambda pb: pb[0].simulate(action[pb[1]]), pairs[:self.main]))
+        sims += [p.simulate(action[b]) for p, b in pairs[self.main:]]
         outs = [p.finish(*sim) for p, sim in zip(self.parts, sims)]
         r = np.concatenate([o[0] for o in outs])
         done = np.concatenate([o[1] for o in outs])
