@@ -207,11 +207,13 @@ REAL_BOARD_FIXTURES = ("bolt_m4", "bolt_m8", "bolt_m12", "bolt_m_16", "gear_base
 
 
 def real_plate_world():
-    """The printed plate's outline in the simulation's world (xy, m), from its fit to the scene (print/task_plate/markers.json)."""
+    """The printed plate's outline in the simulation's world (xy, m), from its fit to the scene (print/$ASSEMBLENIST_PLATE/markers.json)."""
     import json
+    import os
 
     from .tasks import ROOT, SCENE_TO_WORLD
-    fit = json.loads((ROOT / "print/task_plate/markers.json").read_text())["plate_to_scene"]
+    plate = os.environ.get("ASSEMBLENIST_PLATE", "task_plate_v2")      # (the printed board on the cell; task_plate: the first print)
+    fit = json.loads((ROOT / "print" / plate / "markers.json").read_text())["plate_to_scene"]
     R, t = np.asarray(fit["R"]), np.asarray(fit["t_mm"])
     corners = np.array([[0, 0], [318, 0], [318, 316], [0, 316]], float)   # the plate (task_plate_top.npz's bounds), mm
     s = (np.linalg.inv(R) @ (corners - t).T).T / 1000                      # (scene_y, -scene_x)
