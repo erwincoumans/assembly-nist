@@ -1,0 +1,76 @@
+{
+ "dictionary": "DICT_4X4_50",
+ "marker_size_mm": 20.0,
+ "size_mm": [
+  174.0,
+  124.0,
+  18.0
+ ],
+ "note": "tray frame: the centre of its top (mm), x from the gear towards the pegs, z up",
+ "markers": [
+  {
+   "id": 40,
+   "tray_mm": [
+    70.0,
+    40.0
+   ]
+  },
+  {
+   "id": 41,
+   "tray_mm": [
+    70.0,
+    -40.0
+   ]
+  },
+  {
+   "id": 42,
+   "tray_mm": [
+    -45.0,
+    -46.5
+   ]
+  },
+  {
+   "id": 43,
+   "tray_mm": [
+    -45.0,
+    46.5
+   ]
+  }
+ ],
+ "slots": [
+  {
+   "task": "Gl",
+   "tray_mm": [
+    -45.0,
+    0.0
+   ],
+   "pin_mm": [
+    9.4,
+    8.0
+   ]
+  },
+  {
+   "task": "R16",
+   "tray_mm": [
+    25.0,
+    25.0
+   ],
+   "round_pocket_mm": [
+    16.75,
+    15.0
+   ]
+  },
+  {
+   "task": "P16",
+   "tray_mm": [
+    25.0,
+    -25.0
+   ],
+   "pocket_mm": [
+    16.75,
+    10.75,
+    15.0
+   ]
+  }
+ ]
+}

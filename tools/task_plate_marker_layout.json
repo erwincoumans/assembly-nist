@@ -1,0 +1,117 @@
+{
+ "note": "extra board markers (DICT_4X4_50 ids no part or tray carries), plate mm, 20 mm; placed greedily (metamorphysics piper_board_marker_layout.py) for the planar PnP pose over the wrist camera's views: 15.7k recorded (FK, 20 recordings) and the same views moved to the 15 task sites (pegs, bolts, gear shafts); 12 mm from holes, clear of the fixtures. Markers 0-3 stay as in print/task_plate",
+ "predicted_all_views": {
+  "before": {
+   "share_ge2": 0.10485426336526871,
+   "share_ge3": 0.007712373975664377,
+   "share_ge4": 0.002230539685115218,
+   "rot_deg_median": 0.3448661267757416,
+   "rot_deg_p90": 0.39694294333457947
+  },
+  "after": {
+   "share_ge2": 0.8663756251335144,
+   "share_ge3": 0.6941325664520264,
+   "share_ge4": 0.5118710398674011,
+   "rot_deg_median": 0.1580440253019333,
+   "rot_deg_p90": 0.3412823975086212
+  }
+ },
+ "markers": [
+  {
+   "id": 34,
+   "plate_mm": [
+    249.0,
+    63.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 35,
+   "plate_mm": [
+    132.0,
+    63.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 36,
+   "plate_mm": [
+    87.0,
+    18.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 37,
+   "plate_mm": [
+    237.0,
+    267.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 38,
+   "plate_mm": [
+    192.0,
+    63.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 39,
+   "plate_mm": [
+    123.0,
+    276.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 44,
+   "plate_mm": [
+    300.0,
+    120.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 45,
+   "plate_mm": [
+    300.0,
+    195.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 46,
+   "plate_mm": [
+    126.0,
+    207.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 47,
+   "plate_mm": [
+    195.0,
+    156.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 48,
+   "plate_mm": [
+    87.0,
+    48.0
+   ],
+   "size_mm": 20.0
+  },
+  {
+   "id": 49,
+   "plate_mm": [
+    156.0,
+    189.0
+   ],
+   "size_mm": 20.0
+  }
+ ]
+}

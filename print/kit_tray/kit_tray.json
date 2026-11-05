@@ -1,0 +1,335 @@
+{
+ "dictionary": "DICT_4X4_50",
+ "marker_size_mm": 30.0,
+ "note": "tray: the centre of its top (mm), x along its length (the markers' x), y their up, z up; world: the simulation's Piper world (m; tasks.py), the table plane 20 mm above the real table",
+ "trays": {
+  "pegs": {
+   "height_mm": 44.0,
+   "length_mm": 262.0,
+   "width_mm": 110.0,
+   "world_centre_m": [
+    0.15,
+    0.255,
+    0.024
+   ],
+   "world_yaw_deg": 0.0,
+   "markers": [
+    {
+     "id": 4,
+     "tray_mm": [
+      -106.0,
+      0.0
+     ],
+     "world_m": [
+      0.044,
+      0.255,
+      0.024
+     ]
+    },
+    {
+     "id": 5,
+     "tray_mm": [
+      106.0,
+      0.0
+     ],
+     "world_m": [
+      0.256,
+      0.255,
+      0.024
+     ]
+    }
+   ],
+   "slots": [
+    {
+     "task": "R4",
+     "tray_mm": [
+      -66.0,
+      25.0
+     ],
+     "part_pos_world_m": [
+      0.084,
+      0.28,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      4.75,
+      4.75,
+      15.0
+     ]
+    },
+    {
+     "task": "R8",
+     "tray_mm": [
+      -22.0,
+      25.0
+     ],
+     "part_pos_world_m": [
+      0.128,
+      0.28,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      8.75,
+      8.75,
+      15.0
+     ]
+    },
+    {
+     "task": "R12",
+     "tray_mm": [
+      22.0,
+      25.0
+     ],
+     "part_pos_world_m": [
+      0.172,
+      0.28,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      12.75,
+      12.75,
+      15.0
+     ]
+    },
+    {
+     "task": "R16",
+     "tray_mm": [
+      66.0,
+      25.0
+     ],
+     "part_pos_world_m": [
+      0.216,
+      0.28,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      16.75,
+      16.75,
+      15.0
+     ]
+    },
+    {
+     "task": "P4",
+     "tray_mm": [
+      -66.0,
+      -25.0
+     ],
+     "part_pos_world_m": [
+      0.084,
+      0.23,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      4.75,
+      4.75,
+      15.0
+     ]
+    },
+    {
+     "task": "P8",
+     "tray_mm": [
+      -22.0,
+      -25.0
+     ],
+     "part_pos_world_m": [
+      0.128,
+      0.23,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      8.75,
+      7.75,
+      15.0
+     ]
+    },
+    {
+     "task": "P12",
+     "tray_mm": [
+      22.0,
+      -25.0
+     ],
+     "part_pos_world_m": [
+      0.172,
+      0.23,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      12.75,
+      8.75,
+      15.0
+     ]
+    },
+    {
+     "task": "P16",
+     "tray_mm": [
+      66.0,
+      -25.0
+     ],
+     "part_pos_world_m": [
+      0.216,
+      0.23,
+      0.009
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pocket_mm": [
+      16.75,
+      10.75,
+      15.0
+     ]
+    }
+   ]
+  },
+  "gears": {
+   "height_mm": 44.0,
+   "length_mm": 300.0,
+   "width_mm": 110.0,
+   "world_centre_m": [
+    0.16,
+    -0.255,
+    0.024
+   ],
+   "world_yaw_deg": 0.0,
+   "markers": [
+    {
+     "id": 6,
+     "tray_mm": [
+      -125.0,
+      0.0
+     ],
+     "world_m": [
+      0.035,
+      -0.255,
+      0.024
+     ]
+    },
+    {
+     "id": 7,
+     "tray_mm": [
+      125.0,
+      0.0
+     ],
+     "world_m": [
+      0.285,
+      -0.255,
+      0.024
+     ]
+    }
+   ],
+   "slots": [
+    {
+     "task": "Gl",
+     "tray_mm": [
+      -62.0,
+      0.0
+     ],
+     "part_pos_world_m": [
+      0.12825,
+      -0.255,
+      0.019
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pin_mm": [
+      9.4,
+      8.0
+     ]
+    },
+    {
+     "task": "Gm",
+     "tray_mm": [
+      20.0,
+      0.0
+     ],
+     "part_pos_world_m": [
+      0.15975,
+      -0.255,
+      0.019
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pin_mm": [
+      9.4,
+      8.0
+     ]
+    },
+    {
+     "task": "Gs",
+     "tray_mm": [
+      82.0,
+      0.0
+     ],
+     "part_pos_world_m": [
+      0.19125,
+      -0.255,
+      0.019
+     ],
+     "part_quat_wxyz": [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     "pin_mm": [
+      9.4,
+      8.0
+     ]
+    }
+   ]
+  }
+ }
+}
