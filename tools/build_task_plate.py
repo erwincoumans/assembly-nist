@@ -413,7 +413,7 @@ def main():
             deck = deck - section_of(h["poly"]).offset(a.compensation / 2, mf.JoinType.Round)
     floors, cones, feet_clear = [], [], []
     print(f"{'peg':4s} {'hole mm (simulation + compensation)':38s} at (mm)")
-    pockets, pocket_secs, moved = [], [], {}
+    pockets, pocket_secs, moved, peg_secs = [], [], {}, []
     for task in PEGS:
         h = match[task]
         if a.socket_pockets:
@@ -439,6 +439,7 @@ def main():
         moved[id(h)] = hc
         void = mf.Manifold.extrude(cs, DECK + 1.0)      # (the hole and its chamfer at the origin, moved together: their
         cs = cs.translate(hc.tolist())                 #  edges then meet exactly, also in an STL's floats)
+        peg_secs.append(cs)
         if a.peg_floor > 0:
             floors.append(mf.Manifold.extrude(cs.offset(4.0, mf.JoinType.Round) ^ plate, a.peg_floor).translate(
                 [0, 0, -a.peg_floor]))
@@ -603,11 +604,11 @@ def main():
     to_trimesh(bar).export(a.out / "thread_coupon.stl")
     preview(a.out / "task_plate_preview.png", deck,
             [(match[k]["c"], BOLTS[k][0]) for k in BOLTS] + [(c, a.mount_counterbore) for c in mounts], markers, a,
-            pocket_secs)
+            pocket_secs, peg_secs)
     print("wrote", a.out)
 
 
-def preview(path, deck, bolts, markers, a, pockets=(), px=3):
+def preview(path, deck, bolts, markers, a, pockets=(), pegs=(), px=3):
     """The top as printed (black), its holes (grey; the threads at their major diameter) and the markers' white."""
     polys = deck.to_polygons()
     hi = np.max([np.max(p, 0) for p in polys], 0)
@@ -622,6 +623,9 @@ def preview(path, deck, bolts, markers, a, pockets=(), px=3):
             draw.polygon(flip(p), fill=(85, 85, 85))
     for p in sorted(polys, key=lambda p: -abs(area(p))):
         if area(p) < 0 and pockets:
+            draw.polygon(flip(p), fill=(150, 150, 150))
+    for sec in pegs:                # (the peg holes: cut from the body, not the deck's section)
+        for p in sec.to_polygons():
             draw.polygon(flip(p), fill=(150, 150, 150))
     for c, d in bolts:
         draw.ellipse([(c[0] - d / 2) * px, (hi[1] - c[1] - d / 2) * px, (c[0] + d / 2) * px,
