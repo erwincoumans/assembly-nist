@@ -48,14 +48,16 @@ class Grid:
     """Rollouts on the GPU, and the levels that render them."""
 
     def __init__(self, task, qpos, success, done_at, dt, label="", xml=None, mocap=None, look=None, dist=None,
-                 elevation=-35.0, board_fixtures=True, done=0.995, hold_s=1.0):
+                 elevation=-35.0, board_fixtures=True, done=0.995, hold_s=1.0, camera=None):
         import torch
         from .zoom_grid import LEVELS, Level, build_model, grid_order, model_key
         T, N, nq = qpos.shape
         side = int(math.ceil(math.sqrt(N)));side += side % 2
-        key = (model_key(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures), side)
+        key = (model_key(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures, camera), side)
         levels = _LEVELS.pop(key, None)
-        mjm = None if levels else build_model(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures)
+        # (cached levels may not all be built yet: then the model is needed for the rest, as for new ones)
+        mjm = None if levels and all(L is not None for L in levels) else build_model(task, qpos[0, 0], xml, look, dist, elevation,
+                                                                                         board_fixtures, camera)
         assert mjm is None or mjm.nq == nq, (mjm.nq, nq)
         pad = side*side-N
         self.q = torch.as_tensor(np.concatenate([qpos, np.repeat(qpos[:, :1], pad, 1)], 1) if pad else qpos,
@@ -151,13 +153,15 @@ def cell_state(c):
     from ..sim.robot import mat_to_quat
     T = arm_to_sim()
     M = T@printed_to_mesh(np.asarray(c["part_T"], float), c["part"])
-    qpos = np.concatenate([np.asarray(c["q"], float), [max(float(c["gap"]), 0.0)/2]*2, M[:3, 3], mat_to_quat(M[None, :3, :3])[0]])
-    assert len(qpos) == NQ
-    state = np.concatenate([[0.0], qpos, np.zeros(NV)])
     tray = None
     if c.get("tray_T") is not None:
         Mt = T@np.asarray(c["tray_T"], float)
         tray = np.array([Mt[0, 3], Mt[1, 3], np.arctan2(Mt[1, 0], Mt[0, 0]), Mt[2, 3]])
+        from ..sim.movable_tray import TrayPose, snap_to_slot     # (a part seen in its slot starts exactly in it: the gear on its pin)
+        M[:3, 3], M[:3, :3], _ = snap_to_slot(c["task"], M[:3, 3], M[:3, :3], TrayPose(*(float(v) for v in tray)))
+    qpos = np.concatenate([np.asarray(c["q"], float), [max(float(c["gap"]), 0.0)/2]*2, M[:3, 3], mat_to_quat(M[None, :3, :3])[0]])
+    assert len(qpos) == NQ
+    state = np.concatenate([[0.0], qpos, np.zeros(NV)])
     return state, tray
 
 
@@ -193,6 +197,13 @@ def live(c):
     say(status=f"simulated in {time.monotonic()-t0:.0f} s; preparing the views ...")
     if pick:
         show["look"] = qpos[0, :, PART_P].mean(0)+[0.0, 0.0, 0.08]
+    if c.get("board_meshes") and c.get("board_T") is not None:   # (the follower's own board meshes: the real cell's look)
+        from ..real.perception import arm_to_sim
+        from .zoom_grid import real_cell_xml
+        show.update(xml=real_cell_xml(task, c["board_meshes"], arm_to_sim()@np.asarray(c["board_T"], float), tray), mocap=None,
+                    board_fixtures=False)
+        show.setdefault("look", qpos[0, :, PART_P].mean(0)+[0.0, 0.0, 0.08])
+        show.update(dist=0.85, elevation=-32.0)
     return dict(task=task, qpos=qpos.astype(np.float32), success=success, done_at=done_at, dt=dt, **show)
 
 

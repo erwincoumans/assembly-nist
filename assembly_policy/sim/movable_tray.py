@@ -92,6 +92,36 @@ def slot_pose(task_name, pose: TrayPose):
     return pose.to_world(xy, pose.top_z - POCKET_DEPTH), pose.quat
 
 
+def snap_to_slot(task_name, p, R, pose: TrayPose, max_xy=0.012, max_tilt_deg=15.0):
+    """A part seen near its slot, put exactly in it (p, R: the part's position and rotation, the simulation's world): the gear's axis
+    on the pin (a 9.5 mm pin in its 10 mm bore: a seen pose off by more than 0.25 mm would set it on top of the pin), lying flat on
+    the tray's top, its turn about its axis as seen (the teeth's phase); a peg upright on its pocket's floor, the rectangular one
+    turned as the pocket (the nearer of the two ways). Returns (p, R, snapped): unchanged unless the part is within max_xy of its
+    slot and tilted at most max_tilt_deg (else it is not in the slot, and stays where it is seen)."""
+    base = task_name.split("-")[0]
+    if base not in SLOTS:
+        return p, R, False
+    p, R = np.asarray(p, float), np.asarray(R, float)
+    if math.degrees(math.acos(max(-1.0, min(1.0, float(R[2, 2]))))) > max_tilt_deg:
+        return p, R, False
+    yaw = math.atan2(R[1, 0], R[0, 0])
+    task = TASKS[base]
+    if task.family == "gear":
+        k = np.array([task.keypoints[0][0], 0.0, 0.0])
+        axis, target = p + R @ k, pose.to_world(SLOTS[base], pose.top_z - 0.005)
+        if np.linalg.norm(axis[:2] - target[:2]) > max_xy:
+            return p, R, False
+        Rl = quat_to_mat(axis_angle_quat([0.0, 0.0, 1.0], yaw))
+        return target - Rl @ k, Rl, True
+    sp, _ = slot_pose(base, pose)
+    if np.linalg.norm(p[:2] - sp[:2]) > max_xy:
+        return p, R, False
+    if base.startswith("P"):            # (the rectangular peg: the pocket's turn, or half a turn more)
+        d = (yaw - pose.yaw + math.pi / 2) % math.pi - math.pi / 2
+        yaw = yaw - d
+    return np.asarray(sp, float), quat_to_mat(axis_angle_quat([0.0, 0.0, 1.0], yaw)), True
+
+
 LIFT_HEIGHT = 0.10                 # m: a pick-up task's goal, its part this far straight up from its slot
 LIFT_TOLERANCE = 0.05              # m: success when every keypoint is at most this far below its goal's height (any lateral
                                    # offset): the part at least LIFT_HEIGHT - LIFT_TOLERANCE = 5 cm above its slot

@@ -183,7 +183,7 @@ def pick_level(levels, k, ky, out_w):
 MODEL_CACHE = None      # (the compiled models' directory: $XDG_CACHE_HOME or ~/.cache, assembly_nist_zoom)
 
 
-def model_key(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, board_fixtures=True):
+def model_key(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, board_fixtures=True, camera=None):
     """build_model's cache key: its arguments (the start pose only where the camera follows it) and the simulation code's
     and this file's modification times (a change rebuilds)."""
     import hashlib
@@ -193,19 +193,25 @@ def model_key(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, boar
     code = max(f.stat().st_mtime for f in [here, *(here.parents[1]/"sim").glob("*.py")])
     look_key = None if look is None else np.round(np.asarray(look, float), 6).tolist()
     pose_key = np.round(np.asarray(qpos0, float), 6).tolist() if look is None else None
+    cam_key = None if camera is None else np.round(np.asarray(camera, float), 6).tolist()
+    if cam_key is not None:
+        pose_key = None
     raw = repr((task, hashlib.sha1(xml.encode()).hexdigest() if xml else None, bool(board_fixtures), look_key, dist,
-                float(elevation), pose_key, code, os.environ.get("ASSEMBLENIST_ROBOT"), os.environ.get("ASSEMBLENIST_LAYOUT")))
+                float(elevation), pose_key, code, os.environ.get("ASSEMBLENIST_ROBOT"), os.environ.get("ASSEMBLENIST_LAYOUT"))
+               + ((cam_key,) if cam_key is not None else ()))
     return hashlib.sha1(raw.encode()).hexdigest()
 
 
-def build_model(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, board_fixtures=True):
+def build_model(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, board_fixtures=True, camera=None):
     """The scene's model with the zoom camera (the last one). The scene's XML takes seconds to make and compile, so the
-    compiled model is kept on disk (MODEL_CACHE, model_key) and loaded from there next time."""
+    compiled model is kept on disk (MODEL_CACHE, model_key) and loaded from there next time. camera: an explicit view
+    instead of look/dist/elevation, [pos (3), xyaxes (6), fovy (deg)] (MuJoCo's camera: x right, y up, looking along -z),
+    e.g. a real camera's (static_camera())."""
     import os
     from pathlib import Path
     import mujoco
     cache = Path(MODEL_CACHE or Path(os.environ.get("XDG_CACHE_HOME", Path.home()/".cache"))/"assembly_nist_zoom")
-    path = cache/(model_key(task, qpos0, xml, look, dist, elevation, board_fixtures)+".mjb")
+    path = cache/(model_key(task, qpos0, xml, look, dist, elevation, board_fixtures, camera)+".mjb")
     if path.exists():
         try:
             return mujoco.MjModel.from_binary_path(str(path))
@@ -213,9 +219,13 @@ def build_model(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, bo
             pass
     xml = scene_xml(task, board_fixtures) if xml is None else xml
     spec = mujoco.MjSpec.from_string(xml)
-    spec.worldbody.add_camera(name="zoom_view", pos=[0.0, 0.0, 1.0], fovy=45)
+    fovy = 45.0 if camera is None else float(camera[9])
+    spec.worldbody.add_camera(name="zoom_view", pos=[0.0, 0.0, 1.0], fovy=fovy)
     mjm = spec.compile()                               # (once: the camera placed after, in the compiled model)
-    pos, xyaxes = camera_frame(mjm, qpos0, task, look, dist, elevation)
+    if camera is None:
+        pos, xyaxes = camera_frame(mjm, qpos0, task, look, dist, elevation)
+    else:
+        pos, xyaxes = np.asarray(camera[:3], float), np.asarray(camera[3:9], float)
     x, y = np.asarray(xyaxes[:3], float), np.asarray(xyaxes[3:], float)
     R = np.column_stack([x, y, np.cross(x, y)])
     q = np.empty(4)
@@ -235,7 +245,7 @@ def build_model(task, qpos0, xml=None, look=None, dist=None, elevation=-35.0, bo
 
 def zoom_video(task, qpos, success, done_at, dt, out, out_w=1920, out_h=1080, fps=30, speed=0.5, hold_s=1.0,
                zoom_s=20.0, end_s=4.0, max_s=40.0, label="", done=0.995, board_fixtures=True, xml=None, mocap=None,
-               look=None, dist=None, elevation=-35.0):
+               look=None, dist=None, elevation=-35.0, camera=None):
     """qpos (T, N, nq): every episode's qpos at every control step (dt s); success, done_at (N,): its outcome and the
     step it ended at (-1: ran to T-1). speed: simulated seconds per video second. xml: the scene (default: scene_xml);
     mocap (N, nmocap, 7): every episode's mocap bodies' poses (pos, quat wxyz; e.g. the movable tray); look, dist,
@@ -246,7 +256,7 @@ def zoom_video(task, qpos, success, done_at, dt, out, out_w=1920, out_h=1080, fp
     from PIL import Image, ImageDraw, ImageFont
     T, N, nq = qpos.shape
     side = int(math.ceil(math.sqrt(N)));side += side % 2
-    mjm = build_model(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures)
+    mjm = build_model(task, qpos[0, 0], xml, look, dist, elevation, board_fixtures, camera)
     assert mjm.nq == nq, (mjm.nq, nq)
     order = grid_order(side)
     # episodes beyond N (an incomplete grid) show episode 0 frozen at its start
@@ -306,14 +316,71 @@ def zoom_video(task, qpos, success, done_at, dt, out, out_w=1920, out_h=1080, fp
     return n_frames
 
 
+def real_cell_xml(task, board_meshes, T_board, tray=None):
+    """The scene in the real cell's look: the simulation's arm and part, the printed board's meshes (board_meshes: [(stl path, rgba)],
+    in the follower's nominal world) moved by T_board (4x4: that world -> the simulation's), the printed movable tray at tray
+    ([x, y, yaw, underside z], the simulation's world; None: none), the table at the real one's height (the board on 20 mm feet);
+    without the simulation's board, fixtures and fixed kitting trays. Static: no tray mocap."""
+    import tempfile
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+    import trimesh
+    root = ET.fromstring(scene_xml(task, False))
+    wb, asset = root.find("worldbody"), root.find("asset")
+    for g in list(wb.findall("geom")):
+        if g.get("name") == "board" or (g.get("name") or "").startswith("tray_"):
+            wb.remove(g)
+        elif g.get("name") == "table":
+            g.set("pos", "0 0 -0.020")
+    for b in list(wb.findall("body")):
+        if b.get("name") == "fixture":
+            wb.remove(b)
+    T = np.asarray(T_board, float)
+    out = Path(tempfile.gettempdir())/"assembly_nist_real_cell"
+    out.mkdir(exist_ok=True)
+    key = hashlib_key(T)
+    for k, (path, rgba) in enumerate(board_meshes):
+        moved = out/f"{Path(path).stem}_{key}.stl"
+        if not moved.exists():
+            m = trimesh.load(path, process=False)
+            trimesh.Trimesh(np.asarray(m.vertices)@T[:3, :3].T+T[:3, 3], m.faces, process=False).export(moved)
+        ET.SubElement(asset, "mesh", name=f"real_board{k}", file=str(moved))
+        ET.SubElement(wb, "geom", name=f"real_board{k}", type="mesh", mesh=f"real_board{k}", contype="0", conaffinity="0",
+                      rgba=" ".join(f"{float(c):g}" for c in (*list(rgba)[:3], 1.0)))
+    if tray is not None:
+        x, y, yaw, z = (float(v) for v in tray)
+        tray_dir = Path(__file__).resolve().parents[2]/"print/movable_tray"
+        for name, rgba in (("movable_tray_body", "0.92 0.92 0.92 1"), ("movable_tray_inlay", "0.05 0.05 0.06 1")):
+            ET.SubElement(asset, "mesh", name=name, file=str(tray_dir/f"{name}.obj"))
+            ET.SubElement(wb, "geom", name=name, type="mesh", mesh=name, contype="0", conaffinity="0", rgba=rgba,
+                          pos=f"{x} {y} {z}", euler=f"0 0 {yaw}")
+    return ET.tostring(root, encoding="unicode")
+
+
+def hashlib_key(T):
+    import hashlib
+    return hashlib.sha1(np.round(np.asarray(T, float), 6).tobytes()).hexdigest()[:10]
+
+
+def static_camera(pose, K, width):
+    """A real camera as build_model's camera: pose 4x4 camera -> the simulation's world (optical axes: x right, y down,
+    z ahead), K its intrinsics for a picture `width` wide (the tiles keep the zoom view's 16:9; fovy from K's fy and the
+    16:9 height)."""
+    pose, K = np.asarray(pose, float), np.asarray(K, float)
+    h = width*9/16
+    fovy = math.degrees(2*math.atan(0.5*h/K[1, 1]))
+    return np.concatenate([pose[:3, 3], pose[:3, 0], -pose[:3, 1], [fovy]])
+
+
 def save_rollouts(path, task, qpos, success, done_at, dt, label="", xml=None, mocap=None, look=None, dist=None,
-                  elevation=-35.0, board_fixtures=True):
-    """The rollouts and how to show them, for zoom_server.py's replay (the arguments of zoom_video)."""
+                  elevation=-35.0, board_fixtures=True, camera=None):
+    """The rollouts and how to show them, for zoom_server.py's replay (the arguments of zoom_video; camera: build_model's)."""
     np.savez(path, task=task, qpos=np.asarray(qpos, np.float32), success=np.asarray(success, bool),
              done_at=np.asarray(done_at, np.int64), dt=float(dt), label=label, xml=xml or "",
              mocap=np.zeros(0) if mocap is None else np.asarray(mocap, np.float32),
              look=np.zeros(0) if look is None else np.asarray(look, float), dist=-1.0 if dist is None else float(dist),
-             elevation=float(elevation), board_fixtures=bool(board_fixtures))
+             elevation=float(elevation), board_fixtures=bool(board_fixtures),
+             camera=np.zeros(0) if camera is None else np.asarray(camera, float))
 
 
 def load_rollouts(path):
@@ -322,4 +389,5 @@ def load_rollouts(path):
     return dict(task=str(f["task"]), qpos=f["qpos"], success=f["success"], done_at=f["done_at"], dt=float(f["dt"]),
                 label=str(f["label"]), xml=str(f["xml"]) or None, mocap=f["mocap"] if f["mocap"].size else None,
                 look=f["look"] if f["look"].size else None, dist=None if float(f["dist"]) < 0 else float(f["dist"]),
-                elevation=float(f["elevation"]), board_fixtures=bool(f["board_fixtures"]))
+                elevation=float(f["elevation"]), board_fixtures=bool(f["board_fixtures"]),
+                camera=f["camera"] if "camera" in f.files and f["camera"].size else None)

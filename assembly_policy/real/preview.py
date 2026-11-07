@@ -107,15 +107,23 @@ def main():
     ap.add_argument("--speed", type=float, default=0.5, help="the zoom video's simulated seconds per second")
     ap.add_argument("--board-fixtures", action="store_true", help="the other fixtures on the board, as in training "
                     "(default: a plain board with only the task's hole, as the real one)")
+    ap.add_argument("--movable-tray", action="store_true", help="the snapshot's movable tray in the scene for a policy trained "
+                    "without it (an insertion policy picking from the printed tray; evaluate.py's --movable-tray)")
+    ap.add_argument("--task", default=None, help="another task than the snapshot's (e.g. Gl from a Gl-lift snapshot: the same state)")
     ap.add_argument("--width", type=int, default=480); ap.add_argument("--height", type=int, default=360)
     a = ap.parse_args()
     snap = np.load(a.snapshot)
-    task, state = str(snap["task"]), np.asarray(snap["state"], float)
+    task, state = a.task or str(snap["task"]), np.asarray(snap["state"], float)
     device = gpu_devices(a.gpus)[0]
     pol = TorchPolicy(a.policy, [task], device, deterministic=a.deterministic, obs_noise=a.obs_noise, seed=a.seed,
                       noise_profile=a.obs_noise_profile)
     cfg = env_config(pol.args, 8)
-    cfg.kit_tray = True
+    if a.movable_tray:              # (an insertion policy's part in the printed movable tray: the tray as a scene object only)
+        cfg.movable_tray, cfg.kit_tray = True, False
+    if not cfg.movable_tray:        # (a pick-up policy's movable tray replaces the fixed kitting trays)
+        cfg.kit_tray = True
+    elif "tray" in snap.files:      # (the tray's pose: 4 more state columns, as the banks have them; without them it is parked)
+        state = np.r_[state, np.asarray(snap["tray"], float)]
     cfg.force_clamp, cfg.force_limit, cfg.arm_kd_max = a.force_clamp, a.force_limit, a.arm_kd_max
     kw = {} if a.backend == "mujoco" else dict(device=device, **json.loads(a.backend_kw))
     if not a.board_fixtures:
