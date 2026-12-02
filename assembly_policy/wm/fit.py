@@ -20,11 +20,13 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import torch
+import torch.utils.checkpoint
 
 from ..evaluate import env_config
 from ..sim.scene import build_xml
 from ..sim.tasks import TASKS
-from .model import D, DELTA_DIM, S, TaskFrames, WorldModel
+from ..sim.gpu.base import NQ, NV, PART_P
+from .model import NA, D, DELTA_DIM, S, TaskFrames, WorldModel
 
 PHASES = ("free", "held", "near", "insert")
 
@@ -45,9 +47,10 @@ def load(paths, device):
     valid = np.concatenate([np.concatenate([z["valid"], np.zeros((T - len(z["valid"]), z["valid"].shape[1]), bool)])
                             for z in zs], 1)
     engine = np.concatenate([np.full(z["task"].shape, k) for k, z in enumerate(zs)])
-    sane = lambda x: (np.isfinite(x).all(-1) & (np.abs(x[..., 9:12]) < 2).all(-1)      # (parts flung off by the
-                      & (np.linalg.norm(x[..., 25:28], axis=-1) < 5)                    # SDF contacts of MJWarp and
-                      & (np.linalg.norm(x[..., 28:31], axis=-1) < 200))                 # MuJoCo; MMP: 0.01%)
+    v0 = NQ + NA + 2                                                                    # the part's velocities in qvel
+    sane = lambda x: (np.isfinite(x).all(-1) & (np.abs(x[..., PART_P]) < 2).all(-1)    # (parts flung off by the
+                      & (np.linalg.norm(x[..., v0:v0 + 3], axis=-1) < 5)                # SDF contacts of MJWarp and
+                      & (np.linalg.norm(x[..., v0 + 3:v0 + 6], axis=-1) < 200))         # MuJoCo; MMP: 0.01%)
     ok = sane(state)
     valid &= ok[:-1] & ok[1:]
     term_id = np.full(valid.shape, -1, np.int64)
@@ -60,7 +63,7 @@ def load(paths, device):
             term_env.append(z["term_n"] + n0)
             m0 += len(z["term_t"])
         n0 += z["task"].shape[0]
-    term_state = np.concatenate(term_state) if term_state else np.zeros((0, 32), np.float32)
+    term_state = np.concatenate(term_state) if term_state else np.zeros((0, NQ + NV + 1), np.float32)
     term_env = np.concatenate(term_env) if term_env else np.zeros(0, np.int64)
     return dict(state=torch.as_tensor(state, device=device), action=torch.as_tensor(action, device=device),
                 valid=torch.as_tensor(valid, device=device),
@@ -140,6 +143,13 @@ def main():
     ap.add_argument("--features", default="geo", choices=("base", "geo", "geo2", "geo3"))
     ap.add_argument("--prior", type=int, default=1, help="predict the positions' change beyond constant velocity")
     ap.add_argument("--loss", default="mse", choices=("mse", "huber"))
+    ap.add_argument("--arch", default="mlp", choices=("mlp", "gnn"), help="gnn: the contact-point graph network (gnn.py)")
+    ap.add_argument("--latent", type=int, default=128, help="gnn: latent width")
+    ap.add_argument("--rounds", type=int, default=4, help="gnn: message-passing rounds")
+    ap.add_argument("--nodes", default="48,16", help="gnn: contact nodes per environment near the fixture, the fingers")
+    ap.add_argument("--knn", type=int, default=4, help="gnn: neighbours of each contact node")
+    ap.add_argument("--ckpt", type=int, default=0, help="recompute each step's activations in the backward pass")
+    ap.add_argument("--bf16", type=int, default=1, help="gnn: bf16 autocast")
     a = ap.parse_args()
     dev = torch.device(a.device)
     out = Path(a.out)
@@ -157,11 +167,19 @@ def main():
     # normalizers from one-step transitions of the training environments
     t, e = windows(run, train, 1, 200000, gen)
     s, act, tk, en = gather(data, ms, t, e, 1)
-    model = WorldModel(frames, frames.features(s[0], act[0], tk, en).shape[-1],
-                       [int(h) for h in a.hidden.split(",")], a.prior).to(dev)
-    model.inp.fit(frames.features(s[0], act[0], tk, en))
-    model.out.fit(frames.delta(s[0], s[1]) - model.prior(s[0]))
-    opt = torch.optim.Adam(model.net.parameters(), lr=a.lr)
+    if a.arch == "gnn":
+        from .gnn import GNNWorldModel, gnn_config
+        cfg = gnn_config(a)
+        model = GNNWorldModel(frames, frames.features(s[0], act[0], tk, en).shape[-1], cfg, a.prior).to(dev)
+        model.fit_normalizers(s, act, tk, en)
+    else:
+        cfg = None
+        model = WorldModel(frames, frames.features(s[0], act[0], tk, en).shape[-1],
+                           [int(h) for h in a.hidden.split(",")], a.prior).to(dev)
+        model.inp.fit(frames.features(s[0], act[0], tk, en))
+        model.out.fit(frames.delta(s[0], s[1]) - model.prior(s[0]))
+    print(f"{a.arch}: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M parameters", flush=True)
+    opt = torch.optim.Adam(model.parameters(), lr=a.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.steps, eta_min=a.lr * 0.05)
     t0 = time.time()
     for step in range(a.steps + 1):
@@ -170,20 +188,25 @@ def main():
         pred = [s[0]]
         loss = 0.0
         for j in range(a.k):
-            pred.append(model(pred[-1], act[j], tk, en))
+            if a.ckpt:
+                pred.append(torch.utils.checkpoint.checkpoint(model, pred[-1], act[j], tk, en, use_reentrant=False))
+            else:
+                pred.append(model(pred[-1], act[j], tk, en))
             err = frames.delta(s[j + 1], pred[-1]) / model.out.std       # (in units of one step's typical change)
             loss = loss + (torch.nn.functional.huber_loss(err, torch.zeros_like(err), delta=1.0) if a.loss == "huber"
                            else (err ** 2).mean())
         loss = loss / a.k
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.net.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
         if step % 1000 == 0:
-            print(f"step {step}: loss {loss.item():.4f} ({time.time() - t0:.0f}s)", flush=True)
+            print(f"step {step}: loss {loss.item():.4f} ({time.time() - t0:.0f}s, "
+                  f"peak {torch.cuda.max_memory_allocated(dev) / 2 ** 30:.1f} GiB)", flush=True)
     torch.save(dict(model=model.state_dict(), tasks=tasks, hidden=a.hidden, data=a.data, engines=data["engines"],
-                    features=a.features, prior=a.prior, policy=data["policy"]), out / "world_model.pt")
+                    features=a.features, prior=a.prior, policy=data["policy"], arch=a.arch, gnn=cfg,
+                    robot=NA), out / "world_model.pt")
     report = {}
     engines = data["engines"]
     for i, name in enumerate(engines):

@@ -4,10 +4,11 @@ evaluation banks and is held out.
 
 python -m assembly_policy.wm.collect --policy checkpoints/e8192_it12500.pt --out data/wm/mmp.npz --envs 4096 --steps 1500
 
-Saved: state (T + 1, N, 32) float32 [qpos 16, qvel 15, gripper command], action (T, N, 8), valid (T, N) (the transition
-t -> t + 1 is a step of one episode, not across a reset), task (N,), test (N,), tasks (names); the episodes' last
-transitions (valid False) end in term_state (M, 32) at (term_t, term_n): the states the resets replaced, ended by
-term_kind (0 success, 1 safety, 2 timeout).
+Saved: state (T + 1, N, NQ + NV + 1) float32 [qpos, qvel, gripper command] (Panda: 16 + 15 + 1; Piper, with
+ASSEMBLENIST_ROBOT=piper: 15 + 14 + 1), action (T, N, n_arm + 1), valid (T, N) (the transition t -> t + 1 is a step
+of one episode, not across a reset), task (N,), test (N,), tasks (names); the episodes' last transitions (valid False)
+end in term_state (M, NQ + NV + 1) at (term_t, term_n): the states the resets replaced, ended by term_kind (0
+success, 1 safety, 2 timeout).
 """
 from __future__ import annotations
 
@@ -21,6 +22,8 @@ import torch
 
 from ..evaluate import TorchPolicy, env_config
 from ..sim.gpu import make_env
+from ..sim.gpu.base import NQ, NV
+from ..sim.robot_spec import ROBOT
 from ..sim.tasks import BANK_DIR, resolve_tasks
 
 
@@ -39,6 +42,7 @@ def main():
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--nthread", type=int, default=16, help="CPU threads of --backend mujoco")
+    ap.add_argument("--bank-dir", default=str(BANK_DIR), help="reset banks (<task>_{train,eval}.npz)")
     a = ap.parse_args()
     tasks = resolve_tasks(a.tasks)
     rng = np.random.default_rng(a.seed)
@@ -49,7 +53,7 @@ def main():
     task = np.arange(N) % len(tasks)
     test = (np.arange(N) // len(tasks)) % a.test_every == 0          # (every task has test environments)
     noisy = rng.random(N) < a.noise_share
-    banks = {(k, split): np.load(Path(BANK_DIR) / f"{t}_{split}.npz")["states"]
+    banks = {(k, split): np.load(Path(a.bank_dir) / f"{t}_{split}.npz")["states"]
              for k, t in enumerate(tasks) for split in ("train", "eval")}
 
     def starts(ids):
@@ -63,8 +67,9 @@ def main():
         env = make_env(a.backend, tasks, task, cfg, device=a.device, **json.loads(a.backend_kw))
     env.set_states(np.arange(N), starts(np.arange(N)), task)
     T = a.steps
-    state = np.zeros((T + 1, N, 32), np.float32)
-    action = np.zeros((T, N, 8), np.float32)
+    W = NQ + NV + 1
+    state = np.zeros((T + 1, N, W), np.float32)
+    action = np.zeros((T, N, ROBOT.act_dim), np.float32)
     valid = np.zeros((T, N), bool)
     noise_scale = torch.as_tensor(np.where(noisy, a.noise, 0.0)[:, None], dtype=torch.float32, device=a.device)
     term_t, term_n, term_state, term_kind = [], [], [], []
@@ -72,13 +77,13 @@ def main():
 
     def record(t):
         if a.backend == "mujoco":       # (BatchedAssemblyEnv: [time, qpos, qvel])
-            state[t, :, :31] = env.state[:, 1:32]
-            state[t, :, 31] = env.grip_cmd
+            state[t, :, :NQ + NV] = env.state[:, 1:1 + NQ + NV]
+            state[t, :, NQ + NV] = env.grip_cmd
             return
         b = env.backend
-        state[t, :, :16] = b.qpos.cpu().numpy()
-        state[t, :, 16:31] = b.qvel.cpu().numpy()
-        state[t, :, 31] = env.grip_cmd.cpu().numpy()
+        state[t, :, :NQ] = b.qpos.cpu().numpy()
+        state[t, :, NQ:NQ + NV] = b.qvel.cpu().numpy()
+        state[t, :, NQ + NV] = env.grip_cmd.cpu().numpy()
 
     record(0)
     for t in range(T):
@@ -103,8 +108,8 @@ def main():
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     cat = lambda xs, shape, dt: np.concatenate(xs) if xs else np.zeros(shape, dt)
     np.savez(a.out, state=state, action=action, valid=valid, task=task, test=test, noisy=noisy, tasks=np.array(tasks),
-             policy=a.policy, backend=a.backend, term_t=cat(term_t, 0, np.int64), term_n=cat(term_n, 0, np.int64),
-             term_state=cat(term_state, (0, 32), np.float32), term_kind=cat(term_kind, 0, np.int64))
+             policy=a.policy, backend=a.backend, backend_kw=a.backend_kw, robot=ROBOT.name, bank_dir=a.bank_dir, term_t=cat(term_t, 0, np.int64), term_n=cat(term_n, 0, np.int64),
+             term_state=cat(term_state, (0, W), np.float32), term_kind=cat(term_kind, 0, np.int64))
     print(f"saved {a.out}: {T} steps x {N} environments in {time.time() - t0:.0f}s", flush=True)
 
 

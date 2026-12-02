@@ -23,10 +23,13 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from ..sim.gpu.base import TorchFK, quat_to_mat_t
+from ..sim.gpu.base import NQ, NV, TorchFK, quat_to_mat_t
+from ..sim.robot import FINGER_OPEN
+from ..sim.robot_spec import ROBOT
 
-STATE = dict(q=7, qd=7, f=2, fd=2, g=1, p=3, R=9, v=3, w=3)       # the state's layout (37)
-DELTA = dict(q=7, qd=7, f=2, fd=2, p=3, rot=3, v=3, w=3)          # the predicted deltas (30)
+NA = ROBOT.n_arm                                                  # arm joints (Panda 7, Piper 6)
+STATE = dict(q=NA, qd=NA, f=2, fd=2, g=1, p=3, R=9, v=3, w=3)     # the state's layout (Panda 37, Piper 35)
+DELTA = dict(q=NA, qd=NA, f=2, fd=2, p=3, rot=3, v=3, w=3)        # the predicted deltas (Panda 30, Piper 28)
 
 
 def _slices(layout):
@@ -76,12 +79,14 @@ class TaskFrames:
             pos, quat = scene_pose(TASKS[name].part_scene)
             gp.append(pos); gR.append(quat_to_mat(quat)); kp.append(TASKS[name].keypoints)
         self.goal_p, self.goal_R, self.keypoints = f(gp), f(gR), f(kp)
+        self.task_names = list(task_names)
         self.teeth = f([GEARS[TASKS[n].part_asset][1] if TASKS[n].family == "gear" else 0 for n in task_names])
         self.fk = TorchFK(FrankaFK(model), device)
         rng = Indices(model).jnt_range
         self.jlo, self.jhi = f(rng[:, 0]), f(rng[:, 1])
         self.scale = f(ecfg.action_scale_joints) if len(ecfg.action_scale_joints) else ecfg.action_scale
         self.grip_close, self.deadband = ecfg.grip_close, ecfg.grip_deadband
+        self.grip_open = float(FINGER_OPEN)
         self.ntasks = len(task_names)
         self.n_engines = n_engines          # (several: the engine is an input, the simulator context of SuperMimic)
         self.feature_set = features
@@ -89,27 +94,29 @@ class TaskFrames:
         self.device = device
 
     def from_mujoco(self, x, task):
-        """(..., 32) MuJoCo state -> (..., 37) model state."""
+        """(..., NQ + NV + 1) MuJoCo state [qpos, qvel, gripper command] -> (..., STATE_DIM) model state."""
         G, gp = self.goal_R[task], self.goal_p[task]
-        Rw = quat_to_mat_t(x[..., 12:16] / x[..., 12:16].norm(dim=-1, keepdim=True))
+        n, v0 = NA, NQ
+        quat = x[..., n + 5:n + 9]
+        Rw = quat_to_mat_t(quat / quat.norm(dim=-1, keepdim=True))
         out = torch.empty(x.shape[:-1] + (STATE_DIM,), device=x.device)
-        out[..., S["q"]], out[..., S["f"]] = x[..., 0:7], x[..., 7:9]
-        out[..., S["qd"]], out[..., S["fd"]] = x[..., 16:23], x[..., 23:25]
-        out[..., S["g"]] = x[..., 31:32]
+        out[..., S["q"]], out[..., S["f"]] = x[..., 0:n], x[..., n:n + 2]
+        out[..., S["qd"]], out[..., S["fd"]] = x[..., v0:v0 + n], x[..., v0 + n:v0 + n + 2]
+        out[..., S["g"]] = x[..., NQ + NV:NQ + NV + 1]
         Gt = G.transpose(-1, -2)
-        out[..., S["p"]] = (Gt @ (x[..., 9:12] - gp)[..., None])[..., 0]
+        out[..., S["p"]] = (Gt @ (x[..., n + 2:n + 5] - gp)[..., None])[..., 0]
         out[..., S["R"]] = (Gt @ Rw).reshape(x.shape[:-1] + (9,))
-        out[..., S["v"]] = (Gt @ x[..., 25:28, None])[..., 0]
-        out[..., S["w"]] = (Gt @ (Rw @ x[..., 28:31, None]))[..., 0]
+        out[..., S["v"]] = (Gt @ x[..., v0 + n + 2:v0 + n + 5, None])[..., 0]
+        out[..., S["w"]] = (Gt @ (Rw @ x[..., v0 + n + 5:v0 + n + 8, None]))[..., 0]
         return out
 
     def act(self, s, a):
         """The PD targets' offsets from the joints and the gripper's next command (sim/env.py)."""
         q = s[..., S["q"]]
-        target = torch.minimum(torch.maximum(q + self.scale * a[..., :7], self.jlo), self.jhi)
+        target = torch.minimum(torch.maximum(q + self.scale * a[..., :NA], self.jlo[:NA]), self.jhi[:NA])
         g = s[..., S["g"]][..., 0]
-        g = torch.where(a[..., 7] > self.deadband, torch.full_like(g, 0.04),
-                        torch.where(a[..., 7] < -self.deadband, torch.full_like(g, self.grip_close), g))
+        g = torch.where(a[..., NA] > self.deadband, torch.full_like(g, self.grip_open),
+                        torch.where(a[..., NA] < -self.deadband, torch.full_like(g, self.grip_close), g))
         return target - q, g
 
     def features(self, s, a, task, engine=None):
@@ -118,7 +125,7 @@ class TaskFrames:
         dq, g = self.act(s, a)
         G, gp = self.goal_R[task], self.goal_p[task]
         shape = s.shape[:-1]
-        fk = self.fk.forward(s[..., S["q"]].reshape(-1, 7))
+        fk = self.fk.forward(s[..., S["q"]].reshape(-1, NA))
         tcp_w, tcpR_w = fk["tcp_p"].reshape(shape + (3,)), fk["tcp_R"].reshape(shape + (3, 3))
         Gt = G.transpose(-1, -2)
         tcp = (Gt @ (tcp_w - gp)[..., None])[..., 0]
@@ -134,7 +141,7 @@ class TaskFrames:
         if self.feature_set in ("geo", "geo2", "geo3"):
             kp = self.keypoints[task]
             moved = p[..., None, :] + (R @ kp.transpose(-1, -2)).transpose(-1, -2)
-            lin_w, ang_w = self.fk.tcp_twist(fk, s[..., S["qd"]].reshape(-1, 7))
+            lin_w, ang_w = self.fk.tcp_twist(fk, s[..., S["qd"]].reshape(-1, NA))
             lin = (Gt @ lin_w.reshape(shape + (3, 1)))[..., 0]
             ang = (Gt @ ang_w.reshape(shape + (3, 1)))[..., 0]
             carried = lin + torch.cross(ang, p - tcp, dim=-1)      # (the velocity of the part's origin if rigidly held)

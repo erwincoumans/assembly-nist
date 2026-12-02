@@ -16,6 +16,8 @@ import numpy as np
 import torch
 
 from ..sim.gpu import make_env
+from ..sim.gpu.base import NQ, NV
+from ..sim.robot_spec import ROBOT
 from .fit import evaluate, prepare
 
 
@@ -45,21 +47,22 @@ def main():
 
     def state():
         if cpu:
-            x = np.concatenate([env.state[:, 1:32], np.asarray(env.grip_cmd)[:, None]], 1)
+            x = np.concatenate([env.state[:, 1:1 + NQ + NV], np.asarray(env.grip_cmd)[:, None]], 1)
             return torch.as_tensor(x, dtype=torch.float32, device=dev)
         return torch.cat([env.backend.qpos, env.backend.qvel, env.grip_cmd[:, None]], 1).float()
 
     def replay(t, e, s, act, tk):
         ids = slot[e].cpu().numpy()
         x = data["state"][t, e]
-        env.set_states(ids, np.concatenate([np.zeros((len(ids), 1), np.float32), x[:, :31].cpu().numpy()], 1),
+        env.set_states(ids, np.concatenate([np.zeros((len(ids), 1), np.float32), x[:, :NQ + NV].cpu().numpy()], 1),
                        task_of[ids])
-        g = x[:, 31]
+        g = x[:, NQ + NV]
         if cpu:
             env.grip_cmd[ids] = g.cpu().numpy()
         else:
             env.grip_cmd[torch.as_tensor(ids, device=env.grip_cmd.device)] = g.to(env.grip_cmd.device)
-        full = np.zeros((len(task_of), 8), np.float32) if cpu else torch.zeros(len(task_of), 8, device=dev)
+        nA = ROBOT.act_dim
+        full = np.zeros((len(task_of), nA), np.float32) if cpu else torch.zeros(len(task_of), nA, device=dev)
         out = [s[0]]
         for j in range(len(act)):
             full[ids] = act[j].cpu().numpy() if cpu else act[j]

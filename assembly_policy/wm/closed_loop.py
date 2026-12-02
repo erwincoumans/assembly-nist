@@ -45,12 +45,14 @@ def main():
     ap.add_argument("--trials", type=int, default=64, help="starts per task")
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--tasks", default="", help="default: the world model's")
+    ap.add_argument("--bank-dir", default=str(BANK_DIR))
     a = ap.parse_args()
-    tasks = resolve_tasks("all20")
+    tasks = resolve_tasks(a.tasks) if a.tasks else list(torch.load(a.model, map_location="cpu", weights_only=False)["tasks"])
     pol = TorchPolicy(a.policy, tasks, a.device)
     cfg = env_config(pol.args)
     rng = np.random.default_rng(10_000)
-    banks = [np.load(Path(BANK_DIR) / f"{t}_eval.npz") for t in tasks]
+    banks = [np.load(Path(a.bank_dir) / f"{t}_eval.npz") for t in tasks]
     E = np.array([(k, i) for k, b in enumerate(banks) for i in rng.integers(0, len(b["states"]), a.trials)])
     starts = np.stack([banks[k]["states"][i] for k, i in E])
     fam = np.array([banks[k]["family"][i] for k, i in E])

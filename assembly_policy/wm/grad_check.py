@@ -19,7 +19,9 @@ import torch
 from ..sim.gpu import make_env
 from .backend import load_world_model
 from .fit import PHASES, gather, phase_of, prepare, windows_per_env
-from .model import S, so3_log
+from ..sim.gpu.base import NQ, NV
+from ..sim.robot_spec import ROBOT
+from .model import NA, S, so3_log
 
 HORIZONS = (1, 2, 4, 8)
 
@@ -42,8 +44,11 @@ def main():
     ap.add_argument("--data", default="data/wm/mjwarp.npz", help="a collect.py log (its held-out windows)")
     ap.add_argument("--model", required=True)
     ap.add_argument("--backend", default="mjwarp", help="the (deterministic) engine")
+    ap.add_argument("--backend-kw", default="{}", help="the engine's settings (JSON)")
     ap.add_argument("--engine", default=None, help="the engine context of a multi-engine model")
+    ap.add_argument("--chunk", type=int, default=2048, help="the model's rollouts in chunks of this many")
     ap.add_argument("--eps", default="0.01,0.05,0.2", help="engine step sizes (action units)")
+    ap.add_argument("--fp32", type=int, default=1, help="a GNN model: evaluate in fp32 (bf16 rounds away small steps)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
@@ -52,6 +57,8 @@ def main():
     eps = [float(x) for x in a.eps.split(",")]
     data, _, ms, run = prepare([a.data], dev)
     model, ck = load_world_model(a.model, dev)
+    if a.fp32 and hasattr(model, "cfg"):
+        model.cfg["bf16"] = False
     frames = model.frames
     H = max(HORIZONS)
     test = torch.as_tensor(np.nonzero(data["test"])[0], device=dev)
@@ -59,8 +66,9 @@ def main():
     t, e = windows_per_env(run, test, H, gen)
     s, act, tk, _ = gather(data, ms, t, e, H)            # (H + 1, W, 37), (H, W, 8)
     W = len(e)
-    delta = torch.randn(H, W, 8, generator=gen, device=dev)
-    delta[..., 7] = 0                                    # (the gripper's latch is not differentiable)
+    nA = ROBOT.act_dim
+    delta = torch.randn(H, W, nA, generator=gen, device=dev)
+    delta[..., NA] = 0                                   # (the gripper's latch is not differentiable)
     phase = phase_of(frames, s[0], tk).cpu().numpy()
 
     def variants(eps_list):
@@ -71,15 +79,15 @@ def main():
     A = variants(eps)
     V = A.shape[1]
     task_of = data["task"][e].repeat(V).cpu().numpy()
-    env = make_env(a.backend, data["tasks"], task_of, data["ecfg"], device=a.device)
+    env = make_env(a.backend, data["tasks"], task_of, data["ecfg"], device=a.device, **json.loads(a.backend_kw))
     x0 = data["state"][t, e]
     env.set_states(np.arange(V * W), np.concatenate([np.zeros((V * W, 1), np.float32),
-                                                     x0[:, :31].repeat(V, 1).cpu().numpy()], 1), task_of)
-    env.grip_cmd[:] = x0[:, 31].repeat(V).to(env.grip_cmd.device)
+                                                     x0[:, :NQ + NV].repeat(V, 1).cpu().numpy()], 1), task_of)
+    env.grip_cmd[:] = x0[:, NQ + NV].repeat(V).to(env.grip_cmd.device)
     tk_all = tk.repeat(V)
     traj = [s[0][None].expand(V, W, -1)]
     for j in range(H):
-        env.step(A[j].reshape(V * W, 8))
+        env.step(A[j].reshape(V * W, nA))
         x = torch.cat([env.backend.qpos, env.backend.qvel, env.grip_cmd[:, None]], 1).float()
         traj.append(frames.from_mujoco(x, tk_all).reshape(V, W, -1))
     env.close()
@@ -93,7 +101,10 @@ def main():
     if frames.n_engines > 1:
         en = torch.full((Vm * W,), list(ck["engines"]).index(a.engine or a.backend), device=dev)
     with torch.no_grad():
-        pred = model.rollout(s[0].repeat(Vm, 1), A.reshape(H, Vm * W, 8), tk.repeat(Vm), en)
+        s0, AA, tt = s[0].repeat(Vm, 1), A.reshape(H, Vm * W, nA), tk.repeat(Vm)
+        pred = torch.cat([model.rollout(s0[i:i + a.chunk], AA[:, i:i + a.chunk], tt[i:i + a.chunk],
+                                        None if en is None else en[i:i + a.chunk])
+                          for i in range(0, Vm * W, a.chunk)], 1)
     g_model = derivatives(pred.reshape(H + 1, Vm, W, -1), eps_m)
 
     cos = lambda x, y: (x * y).sum(-1) / (x.norm(dim=-1) * y.norm(dim=-1)).clamp(min=1e-12)
