@@ -8,6 +8,7 @@ are written atomically every --save-every iterations and the run resumes automat
 python -m assembly_policy.train --run-dir runs/demo --envs 256 --iters 200          # small local run
 python -m assembly_policy.train --run-dir runs/e8192 --remote-workers 960           # the reported setting
 python -m assembly_policy.train --run-dir runs/mmp --backend mmp --envs 4096           # on the GPU (sim/gpu)
+python -m assembly_policy.train --run-dir runs/mmp --backend mmp --learner cuda        # the learner in plain CUDA
 
 On a GPU backend (--backend mjwarp or mmp) every environment keeps one task (an equal share of environments per
 task) and the success-guided sampler draws each one's starts from its task's bank entries.
@@ -113,6 +114,15 @@ def parse(argv=None):
     ap.add_argument("--accept-timeout", type=float, default=300.0, help="start with partial remote workers after this (s)")
     ap.add_argument("--min-conn-frac", type=float, default=0.5)
     ap.add_argument("--micro-batch", type=int, default=65536, help="samples per forward/backward chunk (GPU memory)")
+    ap.add_argument("--learner", default="torch", choices=("torch", "cuda"),
+                    help="the PPO learner: torch, or plain CUDA (rl/cuda_learner.py: Metamorphysics' MMP_PPO_SimBa; the "
+                         "rollout's policy, GAE and the update; the same checkpoints)")
+    ap.add_argument("--learner-precision", default="tf32", choices=("tf32", "fp32"),
+                    help="--learner cuda's GEMMs: TF32 on the tensor cores with CUTLASS fused epilogues, or FP32 (torch's "
+                         "default precision, and so the torch learner's)")
+    ap.add_argument("--sync-timing", action="store_true",
+                    help="synchronize the learner's device between the rollout's phases, so that the logged t_obs, "
+                         "t_policy and t_sim are each phase's own (costs a little)")
     ap.add_argument("--device", default=None,
                     help="learner device (default: a GPU backend's first of --gpus, else cuda if available)")
     ap.add_argument("--seed", type=int, default=0)
@@ -218,6 +228,11 @@ class Trainer:
         self.args = dict(vars(a), env={k: v for k, v in dataclasses.asdict(self.ecfg).items() if k != "nthread"})
         (self.run / "config.json").write_text(json.dumps(self.args, indent=1))
         self._maybe_resume()
+        self.cl = None
+        if a.learner == "cuda":
+            from .rl.cuda_learner import CudaLearner
+            self.cl = CudaLearner(self.model, self.pts.n_pts, HISTORY * PROPRIO_DIM, ROBOT.act_dim, a, self.dev)
+            self.cl.from_torch(self.model, self.opt, self.lr)
         horizon = int(round(self.ecfg.horizon_s / self.ecfg.control_dt))
         t0 = np.random.default_rng(a.seed + 7).integers(0, horizon, a.envs)   # desynchronized episode clocks
         if a.backend != "mujoco":
@@ -264,12 +279,17 @@ class Trainer:
         return ob if self.noise is None else self.noise(ob, ids if envs is None else envs)
 
     def _points(self, ob):
+        if self.cl is not None:          # (the same point clouds in CUDA)
+            return self.cl.points(self.pts, ob)
         return self.pts(ob["task"], ob["tcp_p"], ob["tcp_R"], ob["part_p"], ob["part_q"], ob["finger"], ob.get("fix_off"),
                         ob.get("tray"))
 
     # ------------------------------------------------------------- checkpoints
     def save(self, keep=False):
+        getattr(self.env, "flush", lambda: None)()     # (the reset provider's pending calls, GpuVecEnv)
         torch.save(self.sampler.state_dict(), self.run / "sampler.pt.tmp"); os.replace(self.run / "sampler.pt.tmp", self.run / "sampler.pt")
+        if self.cl is not None:       # (the CUDA learner's state into the torch model and optimizer: their checkpoint)
+            self.cl.sync_to_torch(self.model, self.opt)
         d = dict(model=self.model.state_dict(), opt=self.opt.state_dict(), lr=self.lr, it=self.it,
                  transitions=self.transitions, args=self.args)
         torch.save(d, self.run / "checkpoint.pt.tmp"); os.replace(self.run / "checkpoint.pt.tmp", self.run / "checkpoint.pt")
@@ -325,45 +345,73 @@ class Trainer:
 
     # ------------------------------------------------------------- rollout
     def collect(self):
+        """The rollout. Times (st): obs (observations and perception errors), policy (point clouds, the policy's passes
+        and the actions to the host), sim (the environments' step), boot (the time-outs' bootstrap values); with
+        --sync-timing each phase's GPU work is waited for at its end."""
         a, N, T = self.a, self.a.envs, self.a.steps
+        cl = self.cl
         rate = a.action_rate_coef if self.it >= a.action_rate_start else 0.0
         buf = {k: [] for k in self.obs_keys}
         acts, logps, vals, rews, dones, mus, valids = [], [], [], [], [], [], []
         st = dict(done=0, success=0, safety=0, ep_len=[], fam_n=np.zeros(len(FAMILIES)), fam_s=np.zeros(len(FAMILIES)),
-                  task_n=np.zeros(len(self.tasks)), task_s=np.zeros(len(self.tasks)), sim=0.0)
+                  task_n=np.zeros(len(self.tasks)), task_s=np.zeros(len(self.tasks)), sim=0.0, obs=0.0, policy=0.0,
+                  boot=0.0)
+        sync = (lambda: torch.cuda.synchronize(self.dev)) if a.sync_timing and self.dev.type == "cuda" else (lambda: None)
         self.model.eval()
+        if cl is not None:
+            cl.begin(self.it)
         for t in range(T):
+            t0 = time.perf_counter()
             ob = self._obs(self.env.observe())
-            alive = torch.as_tensor(self.env.alive_mask(), device=self.dev)
+            alive_np = self.env.alive_mask()
+            sync()
+            t1 = time.perf_counter()
+            st["obs"] += t1 - t0
             with torch.no_grad():
-                self.model.norm.update(ob["prop"][alive])
-                pts = self._points(ob)
-                dist = self.model.dist(pts, ob["prop"])
-                act = dist.sample()
-                logp = dist.log_prob(act).sum(-1)
-                v = self.model.value(pts, ob["prop"])
+                if cl is None:
+                    alive = torch.as_tensor(alive_np, device=self.dev)
+                    self.model.norm.update(ob["prop"][alive])
+                    pts = self._points(ob)
+                    dist = self.model.dist(pts, ob["prop"])
+                    act = dist.sample()
+                    logp = dist.log_prob(act).sum(-1)
+                    v = self.model.value(pts, ob["prop"])
+                else:                                    # (the CUDA learner keeps the rollout's rows itself)
+                    act = cl.act(t, self._points(ob), ob["prop"], alive_np)
                 # smoothness term; the previous arm action is the newest proprio frame's PREV_ARM columns
                 prev = ob["prop"].view(N, HISTORY, PROPRIO_DIM)[:, -1, PREV_ARM]
-                rate_pen = (rate * ((act[:, :ROBOT.n_arm] - prev) ** 2).sum(1)).cpu().numpy()
-            t1 = time.perf_counter()
-            r, done, info, final_obs, finished = self.env.step(act.cpu().numpy())
-            st["sim"] += time.perf_counter() - t1
+                rate_pen = rate * ((act[:, :ROBOT.n_arm] - prev) ** 2).sum(1)
+            # (a GPU backend takes the actions on the device: the host does not wait for the policy)
+            act_env = act if getattr(self.env, "takes_torch", False) else act.cpu().numpy()
+            t1b = time.perf_counter()
+            st["policy"] += t1b - t1
+            r, done, info, final_obs, finished = self.env.step(act_env)
+            sync()
+            t2 = time.perf_counter()
+            st["sim"] += t2 - t1b
             valid = info["valid"]
-            r = r.astype(np.float32) - np.where(valid, rate_pen, 0.0).astype(np.float32)
+            # the rewards on the device, as the rollout keeps them (float32 throughout, as they were in numpy)
+            r = torch.as_tensor(np.asarray(r, np.float32), device=self.dev) \
+                - torch.where(torch.as_tensor(valid, device=self.dev), rate_pen, 0.0)
             ids = np.nonzero(done)[0]
             if len(ids) and info["timeout"][ids].any():   # time-outs bootstrap from the final state's value
                 sel = np.nonzero(info["timeout"][ids])[0]
                 obf = self._obs(final_obs, sel, envs=ids[sel])
                 with torch.no_grad():
-                    r[ids[sel]] += a.gamma * self.model.value(self._points(obf), obf["prop"]).cpu().numpy()
+                    vf = (self.model.value if cl is None else cl.value)(self._points(obf), obf["prop"])
+                    r[torch.as_tensor(ids[sel], device=self.dev)] += a.gamma * vf
             if len(ids) and self.noise is not None:     # (the next episodes' calibration errors)
                 self.noise.reset(ids)
-            for k in self.obs_keys:
-                buf[k].append(ob[k])
-            acts.append(act); logps.append(logp); vals.append(v); mus.append(dist.mean)
-            rews.append(torch.as_tensor(r, device=self.dev))
-            # a transition whose worker was lost (or that precedes a worker joining) ends the GAE trace
-            dones.append(torch.as_tensor(done | ~valid, device=self.dev)); valids.append(torch.as_tensor(valid, device=self.dev))
+            st["boot"] += time.perf_counter() - t2
+            if cl is not None:
+                cl.store(t, r, done, valid)
+            else:
+                for k in self.obs_keys:
+                    buf[k].append(ob[k])
+                acts.append(act); logps.append(logp); vals.append(v); mus.append(dist.mean)
+                rews.append(torch.as_tensor(r, device=self.dev))
+                # a transition whose worker was lost (or that precedes a worker joining) ends the GAE trace
+                dones.append(torch.as_tensor(done | ~valid, device=self.dev)); valids.append(torch.as_tensor(valid, device=self.dev))
             if len(ids):
                 succ = info["success"][ids]
                 st["done"] += len(ids); st["success"] += int(succ.sum()); st["safety"] += int(info["safety"][ids].sum())
@@ -371,6 +419,10 @@ class Trainer:
                 np.add.at(st["fam_n"], self.bank_F[finished], 1); np.add.at(st["fam_s"], self.bank_F[finished], succ)
                 np.add.at(st["task_n"], self.bank_T[finished], 1); np.add.at(st["task_s"], self.bank_T[finished], succ)
         ob = self._obs(self.env.observe())
+        if cl is not None:                               # (GAE in the CUDA learner, on its rollout)
+            with torch.no_grad():
+                self.transitions += cl.finish(cl.value(self._points(ob), ob["prop"]))
+            return None, st
         with torch.no_grad():
             last_v = self.model.value(self._points(ob), ob["prop"])
         batch = {k: torch.stack(v) for k, v in buf.items()}
@@ -390,6 +442,9 @@ class Trainer:
 
     # ------------------------------------------------------------- PPO update
     def update(self, batch):
+        if self.cl is not None:
+            logs, self.lr = self.cl.update()
+            return logs
         a = self.a
         self.model.train()
         n_all = batch["rew"].numel()
@@ -462,7 +517,9 @@ class Trainer:
             n_ep = max(st["done"], 1)
             rec = dict(it=self.it, transitions=self.transitions, force_limit=self.ecfg.force_limit,
                        track_p=getattr(self.noise, "track_p", None), fps=a.envs * a.steps / (time.time() - t0),
-                       t_sim=st["sim"], t_update=time.time() - t1, lr=self.lr, std=float(self.model.std().mean()),
+                       t_sim=st["sim"], t_update=time.time() - t1, t_obs=st["obs"], t_policy=st["policy"],
+                       t_boot=st["boot"], lr=self.lr,
+                       std=self.cl.std_mean() if self.cl is not None else float(self.model.std().mean()),
                        episodes=st["done"], success=st["success"] / n_ep, safety=st["safety"] / n_ep,
                        ep_len=float(np.mean(st["ep_len"])) if st["ep_len"] else 0.0,
                        fam_success={f: (st["fam_s"][i] / st["fam_n"][i] if st["fam_n"][i] else None) for i, f in enumerate(FAMILIES)},

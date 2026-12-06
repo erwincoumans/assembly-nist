@@ -49,11 +49,14 @@ class ResetSampler:
         if self._group_cdf is None or self._group_cdf[0] is not group_of:
             self._group_cdf = (group_of, {})
         cache = self._group_cdf[1]
+        weights = None              # (the whole bank's, once: an update clears the groups' cdfs)
         for g in np.unique(groups):
             sel = np.nonzero(groups == g)[0]
             if g not in cache:
                 idx = np.nonzero(group_of == g)[0]
-                w = np.ones(len(idx)) if self.mode == "uniform" else self.weights()[idx]
+                if self.mode != "uniform" and weights is None:
+                    weights = self.weights()
+                w = np.ones(len(idx)) if self.mode == "uniform" else weights[idx]
                 cache[g] = (idx, np.cumsum(w) / w.sum())
             idx, cdf = cache[g]
             out[sel] = idx[np.minimum(np.searchsorted(cdf, self.rng.random(len(sel))), len(idx) - 1)]

@@ -214,7 +214,9 @@ class GpuAssemblyEnv:
                                Jt.transpose(1, 2) @ tau[:, :, None])[:, :, 0].norm(dim=1)
         return lead * (self.ecfg.force_clamp / f.clamp_min(1e-9)).clamp(max=1.0)[:, None]
 
-    def step(self, action):
+    def step(self, action, during=None):
+        """during: called once the step's work is all queued on the device, before its results are read back (host work
+        that then runs alongside the physics)."""
         a = torch.as_tensor(np.asarray(action) if not torch.is_tensor(action) else action, dtype=torch.float32,
                             device=self.dev)
         q = self.backend.qpos[:, ARM_Q]
@@ -282,6 +284,8 @@ class GpuAssemblyEnv:
         self.prev_action = a.clone()
         prop = torch.nan_to_num(self._proprio())
         self.hist = torch.cat([self.hist[:, 1:], prop[:, None]], 1)
+        if during is not None:
+            during()
         out = {k: v.cpu().numpy() for k, v in dict(reward=reward, success=success, safety=safety, d_asm=d_asm,
                                                     cost=cost, unstable=nonfinite).items()}
         timeout = (self.t >= self.horizon_env) & ~out["success"] & ~out["safety"]

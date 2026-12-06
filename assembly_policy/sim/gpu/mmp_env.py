@@ -94,6 +94,24 @@ class MMPConfig:
     # drive's gains), "torque_bias" sigma [N m] (a constant torque on each arm joint: a real arm's gravity model's
     # error), "seed"
     randomize: dict = field(default_factory=dict)
+    # each environment a solver group of its own (World.set_solver_groups_from_worlds: the robot and the part of an
+    # environment solved by a block of their own, all environments at once) instead of the solver grid's cells, whose
+    # eight colours each solve ~9 environments' manifolds one after the other: 1.6x the physics, the same results
+    solver_groups: bool = True
+    # a body pair of more manifolds than this is solved as one manifold per normal direction (set_pgs
+    # max_manifolds_per_pair; 0: off): a gear meshing with its neighbours has 44-148 piece pairs, the connectors' SDF
+    # contacts are 32+ one-point manifolds, and the solve's time is the longest chain of manifolds on one part (2x)
+    max_manifolds_per_pair: int = 4
+    # the parts of these task families keep all their manifolds (their shapes opt out of the reduction,
+    # set_shape_manifold_reduction): a nut's thread contacts (SDF or convex pieces) have normals within a few degrees
+    # of each other, so a reduction merges them, and nuts slide down their bolts without turning (nut success 0.18 ->
+    # 0.10); a rod's hole is a ring of 36 boxes, whose ~22-degree merges cost 0.02-0.03 rod success. (By the part, not
+    # the fixture: the fingers against a rod's ring of boxes are reduced still - 56 robot manifolds otherwise)
+    unreduced_families: tuple = ("nut", "rod")
+    # the arm's base (link0, fixed) touches the table plane: one manifold in every environment and world step that does
+    # nothing but take its place in the robot's serial contact pass. MuJoCo filters it as a child of the world body (as
+    # it does the base against the board and the obstacles): the base then collides with the part only
+    base_contacts: bool = False
 
 
 def _import_mmp():
@@ -200,6 +218,7 @@ class _Joint:
         self.name, self.type, self.parent, self.child = name, kind, parent, child
         self.position, self.rotation, self.axis = np.zeros(3), np.array([0., 0., 0., 1.]), np.array([1., 0., 0.])
         self.lower = self.upper = self.effort = self.velocity = None
+        self.mimic = None           # (robots.py's URDF mimic; the fingers' coupling is MMPConfig.finger_coupling)
 
     @property
     def movable(self):
@@ -510,8 +529,18 @@ class MMPBackend:
         for e, k in enumerate(self.task):
             if self.scenes[int(k)].sdf:
                 contype[self.fix_body[e]], conaffinity[self.fix_body[e]] = BOLT_PROXY, GRIP | ARM
+        if not cfg.base_contacts:
+            b = links[:, art.link_names.index("link0")]
+            b = b[b >= 0]
+            contype[b], conaffinity[b] = 0, PART
         world.set_body_collision_filters(contype, conaffinity)
-        world.set_pgs(**cfg.pgs)
+        world.set_pgs(**{"max_manifolds_per_pair": cfg.max_manifolds_per_pair, **cfg.pgs})
+        for k, scene in self.scenes.items():
+            if TASKS[task_names[k]].family in cfg.unreduced_families:
+                world.set_shape_manifold_reduction(scene.part_shape, False)
+        if cfg.solver_groups:
+            # (the pair filter's worlds, as add_robots and _body_world gave them: an environment each)
+            world.set_solver_groups_from_worlds()
 
         # shared views of the robots' arrays and the bodies' records
         wpdev = wp.get_device(str(self.dev))
@@ -560,13 +589,19 @@ class MMPBackend:
                                None if cfg.geometry == "mjwarp" else self.scenes[k].iquat))
             if cfg.geometry == "mjwarp":
                 self.sdf = SdfContacts([g[:5] for g in groups], pcfg, str(self.dev), world.stream_ptr)
+                # its records and their count on the device, solved with MMP's own by each world step
+                # (World.set_external_contacts): no count read back, the step one CUDA graph
+                world.set_external_contacts(self.sdf.records.data_ptr(), self.sdf.capacity, self.sdf.count.data_ptr())
             else:
                 self.sdf = SdfDcdContacts(mmp, world, groups, str(self.dev), world.stream_ptr, **cfg.sdfdcd)
-            self.combined = torch.zeros(0, 28, device=self.dev)
+                self.combined = torch.zeros(0, 28, device=self.dev)
             # (the SDF collision's kernels built and its graph captured now, not in a simulation thread)
             with torch.cuda.stream(self.stream):
                 self._read()
-                self.sdf.compute(self.qpos)
+                if cfg.geometry == "mjwarp":
+                    self.sdf.compute_device(self.qpos)
+                else:
+                    self.sdf.compute(self.qpos)
         self.world.synchronize()
 
     def close(self):
@@ -646,9 +681,16 @@ class MMPBackend:
             self.control[env_ids, :n, 3] = self.bias[env_ids]
 
     def _world_step(self, dt):
-        """world.step(dt), or with SDF contacts its stages, the SDF contacts appended to MMP's own."""
+        """world.step(dt), with SDF contacts first those (MuJoCo Warp's: on the device, solved with MMP's own by the
+        step; MMP's SdfCollider: by the stages, the SDF contacts appended to MMP's own)."""
         w = self.world
         if self.sdf is None:
+            w.step(dt)
+            return
+        if self.cfg.geometry == "mjwarp":
+            with torch.cuda.stream(self.stream):
+                self._read()
+                self.sdf.compute_device(self.qpos)
             w.step(dt)
             return
         w.compute_aabbs()

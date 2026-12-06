@@ -116,11 +116,11 @@ class WMBackend:
 
 
 class WMEnv(GpuAssemblyEnv):
-    def step(self, action):
+    def step(self, action, during=None):
         a = torch.as_tensor(np.asarray(action) if not torch.is_tensor(action) else action, dtype=torch.float32,
                             device=self.dev)
         self.backend.begin(a, self.grip_cmd)
-        return super().step(a)
+        return super().step(a, during)
 
 
 def make_wm_env(task_names, task_of_env, ecfg, device="cuda:0", model=None, engine=None):

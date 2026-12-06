@@ -97,10 +97,68 @@ def _to_mmp(nacon: wp.array(dtype=int), dist: wp.array(dtype=float), pos: wp.arr
     out_i[r, 27] = 0
 
 
-def canonical(records):
+@wp.func
+def _key(r: wp.array2d(dtype=wp.int32), i: int, hi: int, lo: int):
+    """canonical()'s pack(hi, lo): two words of record i as a signed 64-bit key"""
+    return (wp.int64(r[i, hi]) << wp.int64(32)) | (wp.int64(r[i, lo]) & wp.int64(0xFFFFFFFF))
+
+
+@wp.func
+def _before(r: wp.array2d(dtype=wp.int32), i: int, j: int):
+    """record i before record j in canonical()'s order within a group (the point, the distance and the normal, then the
+    index: its sorts are stable)"""
+    a = _key(r, i, 0, 24)
+    b = _key(r, j, 0, 24)
+    if a != b:
+        return a < b
+    a = _key(r, i, 2, 1)
+    b = _key(r, j, 2, 1)
+    if a != b:
+        return a < b
+    a = _key(r, i, 16, 3)
+    b = _key(r, j, 16, 3)
+    if a != b:
+        return a < b
+    a = _key(r, i, 18, 17)
+    b = _key(r, j, 18, 17)
+    if a != b:
+        return a < b
+    return i < j
+
+
+@wp.kernel
+def _rank_groups(r: wp.array2d(dtype=wp.int32), order: wp.array(dtype=wp.int64), group: wp.array(dtype=wp.int64),
+                 out: wp.array2d(dtype=wp.int32)):
+    """records by group (order: sorted by their group, part body and geom pair; the ones that are not contacts last,
+    INT64_MAX) to out in canonical()'s order: each at its group's start plus its rank in the group, childA the geom
+    pair * 1024 + the rank. A thread per record; groups hold a few dozen records at most."""
+    p = wp.tid()
+    g = group[p]
+    if g == wp.int64(9223372036854775807):
+        return
+    i = wp.int32(order[p])
+    s = p
+    while s > 0 and group[s - 1] == g:
+        s -= 1
+    n = group.shape[0]
+    e = p + 1
+    while e < n and group[e] == g:
+        e += 1
+    rank = int(0)
+    for q in range(s, e):
+        if q != p and _before(r, wp.int32(order[q]), i):
+            rank += 1
+    for k in range(CONTACT_WORDS):
+        out[s + rank, k] = r[i, k]
+    out[s + rank, 24] = r[i, 24] * 1024 + rank
+
+
+def canonical(records, valid=None):
     """Contact records (n, 28) put in an order of their contents in place: by the part's body and the geom pair (childA
     as _to_mmp writes it), then the point, the distance and the normal; childA becomes geom pair * 1024 + the rank among
-    the pair's contacts."""
+    the pair's contacts. valid: (n,) bool, the records that are contacts (None: all); the others go after them, in no
+    order - the valid ones' order is the same as without them, so the records can be a fixed capacity whose count
+    stays on the device."""
     n = len(records)
     if n < 2:
         if n:
@@ -108,8 +166,9 @@ def canonical(records):
         return
     b = records.view(torch.int32)
     pack = lambda hi, lo: (b[:, hi].long() << 32) | (b[:, lo].long() & 0xFFFFFFFF)
+    last = pack(22, 24) if valid is None else torch.where(valid, pack(22, 24), torch.iinfo(torch.int64).max)
     order = torch.arange(n, device=records.device)
-    for key in (pack(18, 17), pack(16, 3), pack(2, 1), pack(0, 24), pack(22, 24)):     # least significant first
+    for key in (pack(18, 17), pack(16, 3), pack(2, 1), pack(0, 24), last):     # least significant first
         order = order[torch.sort(key[order], stable=True).indices]
     records[:] = records[order]
     group = pack(22, 24)
@@ -160,6 +219,16 @@ class SdfContacts:
         self._i = wp.from_torch(self.records.view(torch.int32), dtype=wp.int32)
         self.graph = None
         self.qpos_src = None
+        # compute_device: the records' count on the device (int32, as MMP reads it), each record's task block and
+        # index in it, and the tasks' contact counts (MuJoCo Warp's nacon) as torch views
+        self.count = torch.zeros(1, dtype=torch.int32, device=device)
+        caps = torch.as_tensor([t.capacity for t in self.tasks], device=device)
+        self._block = torch.repeat_interleave(torch.arange(len(self.tasks), device=device), caps)
+        self._in_block = torch.arange(self.capacity, device=device) - (torch.cumsum(caps, 0) - caps)[self._block]
+        self._caps = caps.int()
+        self._nacon = [wp.to_torch(t.d.nacon) for t in self.tasks]
+        self._out = torch.zeros_like(self.records)
+        self._out_i = wp.from_torch(self._out.view(torch.int32), dtype=wp.int32)
 
     def _record(self):
         import mujoco_warp as mjw
@@ -198,6 +267,31 @@ class SdfContacts:
             offset += t.capacity
         canonical(self.records[:out])
         return out
+
+    def compute_device(self, qpos):
+        """compute(), with nothing read back: the records stay a fixed capacity, each task's block where _to_mmp wrote
+        it, in their canonical order with the ones that are not contacts after them, and their count goes to `count`
+        on the device (MMP's World.set_external_contacts takes both). In the current torch stream, which must be the
+        world's (the graph is launched in it)."""
+        if self.graph is None or qpos.data_ptr() != self.qpos_src.data_ptr():
+            self.qpos_src = qpos
+            with wp.ScopedStream(self.stream):
+                self._record()                    # (builds the kernels)
+                with wp.ScopedCapture() as cap:
+                    self._record()
+            self.graph = cap.graph
+        wp.capture_launch(self.graph, stream=self.stream)
+        n = torch.minimum(torch.cat(self._nacon), self._caps)
+        # canonical()'s order with a sort by group only, the ranks in the groups by a thread each (the same order, at a
+        # tenth of its five sorts and its scan over the whole capacity: the records are a few % of it)
+        b = self.records.view(torch.int32)
+        group = torch.where(self._in_block < n[self._block],
+                            (b[:, 22].long() << 32) | (b[:, 24].long() & 0xFFFFFFFF), torch.iinfo(torch.int64).max)
+        group, order = torch.sort(group, stable=True)
+        wp.launch(_rank_groups, self.capacity, inputs=[self._i, wp.from_torch(order), wp.from_torch(group), self._out_i],
+                  stream=self.stream)
+        self.records.copy_(self._out)
+        self.count.copy_(n.sum(0, keepdim=True))
 
 
 # SdfDcdContacts' collider settings by family, and by task where one differs (pretrained policy, 64 to 160 episodes

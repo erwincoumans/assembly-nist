@@ -83,11 +83,20 @@ def split_tasks(n_envs, n_tasks, share=None):
 
 class GpuVecEnv(LocalVecEnv):
     """LocalVecEnv on a GPU backend (sim/gpu.make_env): task_of_env fixes each environment's task, and
-    provider(k, finished, outcomes, tasks=...) draws the next entries within those tasks."""
+    provider(k, finished, outcomes, tasks=...) draws the next entries within those tasks.
 
-    def __init__(self, backend, task_names, task_of_env, ecfg: EnvConfig, provider, t0=None, **backend_kw):
+    The finished environments restart from the entries drawn for them before (next_state); the provider records their
+    outcomes and draws their next ones while the next step's physics runs (overlap_provider; the same calls in the
+    same order, only later; flush() makes them now), not while the device waits. step takes torch actions too."""
+
+    takes_torch = True
+
+    def __init__(self, backend, task_names, task_of_env, ecfg: EnvConfig, provider, t0=None, overlap_provider=True,
+                 **backend_kw):
         from ..sim.gpu import make_env
         self.provider = provider
+        self.overlap_provider = overlap_provider
+        self._pending = None            # (ids, finished entries, outcomes) for the provider
         self.task_of_env = np.asarray(task_of_env, dtype=np.int64)
         n_envs = len(self.task_of_env)
         self.env = make_env(backend, task_names, self.task_of_env, ecfg, **backend_kw)
@@ -106,12 +115,23 @@ class GpuVecEnv(LocalVecEnv):
         return self.finish(*self.simulate(action))
 
     def simulate(self, action):
-        """The physics of a step (no provider calls: safe in a thread of its own, see MultiGpuVecEnv)."""
+        """The physics of a step (no provider calls unless overlap_provider: else safe in a thread of its own, see
+        MultiGpuVecEnv)."""
         ep_len = self.env.t + 1
-        return (ep_len,) + tuple(self.env.step(action))
+        return (ep_len,) + tuple(self.env.step(action, during=self.flush if self.overlap_provider else None))
+
+    def flush(self):
+        """The provider's pending calls (the last finished environments' outcomes and next entries)."""
+        if self._pending is None:
+            return
+        ids, finished, outcomes = self._pending
+        self._pending = None
+        e, s, t = self.provider(len(ids), finished, outcomes, tasks=self.task_of_env[ids])
+        self.next_entry[ids], self.next_state[ids], self.next_task[ids] = e, s, t
 
     def finish(self, ep_len, r, done, info):
         """The resets after a step: the finished environments' final observations, their next starts."""
+        self.flush()
         ids = np.nonzero(done)[0]
         final_obs = None
         finished = self.entry[ids].copy()
@@ -120,8 +140,9 @@ class GpuVecEnv(LocalVecEnv):
             final_obs = {k: o[k][ids] for k in OBS_KEYS + (("tray",) if "tray" in o else ())}   # (the movable tray's poses)
             self.env.set_states(ids, self.next_state[ids], self.next_task[ids])
             self.entry[ids] = self.next_entry[ids]
-            e, s, t = self.provider(len(ids), finished, info["success"][ids], tasks=self.task_of_env[ids])
-            self.next_entry[ids], self.next_state[ids], self.next_task[ids] = e, s, t
+            self._pending = (ids, finished, info["success"][ids])
+            if not self.overlap_provider:
+                self.flush()
         info["ep_len"] = ep_len
         info["valid"] = np.ones(self.N, bool)
         return r, done, info, final_obs, finished
@@ -150,8 +171,9 @@ class MultiGpuVecEnv:
             start += n
         self.blocks = [s[3] for s in specs]
         self.main = len(devices)
+        # (the parts' physics run in threads at once, and the provider is not thread-safe: called in their resets)
         self.parts = [GpuVecEnv(be, task_names, task_of_env[b], ecfg, provider,
-                                None if t0 is None else np.asarray(t0)[b], device=d, **kw)
+                                None if t0 is None else np.asarray(t0)[b], overlap_provider=False, device=d, **kw)
                       for be, d, kw, b in specs]
         self.horizon = self.parts[0].horizon
         self.gather = torch.device(gather)
@@ -164,8 +186,14 @@ class MultiGpuVecEnv:
     def observe(self):
         return self._cat([p.observe() for p in self.parts])
 
+    takes_torch = True
+
+    def flush(self):
+        for p in self.parts:
+            p.flush()
+
     def step(self, action):
-        action = np.asarray(action)
+        action = action if self._torch.is_tensor(action) else np.asarray(action)
         pairs = list(zip(self.parts, self.blocks))
         sims = list(self.pool.map(lambda pb: pb[0].simulate(action[pb[1]]), pairs[:self.main]))
         sims += [p.simulate(action[b]) for p, b in pairs[self.main:]]
